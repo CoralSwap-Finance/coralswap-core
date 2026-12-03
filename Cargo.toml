@@ -35,7 +35,7 @@ default-members = [
 resolver = "2"
 
 [workspace.dependencies]
-soroban-sdk = "27.0.2"
+soroban-sdk = "30.0.0"
 soroban-token-sdk = "27.0.2"
 soroban-env-common = "27.0.2"
 soroban-env-host = "27.0.2"
