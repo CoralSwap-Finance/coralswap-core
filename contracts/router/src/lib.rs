@@ -11,6 +11,9 @@ mod storage;
 #[cfg(test)]
 mod test;
 
+#[cfg(test)]
+mod limit_order_integration;
+
 use errors::RouterError;
 use events::RouterEvents;
 use helpers::{
