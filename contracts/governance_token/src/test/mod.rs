@@ -1,5 +1,6 @@
 mod auth_matrix;
 mod governance;
+mod proposal_lifecycle;
 
 use crate::errors::GovTokenError;
 use crate::storage::GovTokenKey;
@@ -9,7 +10,7 @@ use soroban_sdk::testutils::Address as _;
 use soroban_sdk::testutils::Ledger as _;
 use soroban_sdk::{Address, Env, String};
 
-// ── Test context ──────────────────────────────────────────────────────────
+// ?? Test context ??????????????????????????????????????????????????????????
 
 struct Ctx {
     env: Env,
@@ -43,7 +44,7 @@ impl Ctx {
     }
 }
 
-// ── Initialization & metadata ──────────────────────────────────────────────
+// ?? Initialization & metadata ??????????????????????????????????????????????
 
 #[test]
 fn test_initialize_sets_admin_and_metadata() {
@@ -91,7 +92,7 @@ fn test_invalid_metadata_rejected() {
     assert_eq!(result, Err(Ok(GovTokenError::InvalidMetadata)));
 }
 
-// ── Basic token operations ─────────────────────────────────────────────────
+// ?? Basic token operations ?????????????????????????????????????????????????
 
 #[test]
 fn test_mint_and_balance() {
@@ -165,13 +166,13 @@ fn test_admin_transfer() {
     assert_eq!(c.gov.admin(), new_admin);
 }
 
-// ── Delegation & voting power ─────────────────────────────────────────────
+// ?? Delegation & voting power ?????????????????????????????????????????????
 
 #[test]
 fn test_delegates_default_is_self() {
     let c = Ctx::new();
     let user = Address::generate(&c.env);
-    // No delegation set yet → should return self
+    // No delegation set yet ? should return self
     assert_eq!(c.gov.delegates(&user), user);
 }
 
@@ -255,7 +256,7 @@ fn test_mint_increases_delegate_votes() {
     c.gov.delegate(&alice, &bob);
     assert_eq!(c.gov.get_votes(&bob), 500);
 
-    // Mint more to Alice → Bob's votes increase
+    // Mint more to Alice ? Bob's votes increase
     c.mint(&alice, 300);
     assert_eq!(c.gov.get_votes(&bob), 800);
     assert_eq!(c.gov.balance(&alice), 800);
@@ -271,7 +272,7 @@ fn test_burn_decreases_delegate_votes() {
     c.gov.delegate(&alice, &bob);
     assert_eq!(c.gov.get_votes(&bob), 1_000);
 
-    // Burn 400 → Bob's votes decrease
+    // Burn 400 ? Bob's votes decrease
     c.gov.burn(&alice, &400);
     assert_eq!(c.gov.get_votes(&bob), 600);
     assert_eq!(c.gov.balance(&alice), 600);
@@ -283,12 +284,12 @@ fn test_delegate_with_zero_balance() {
     let alice = Address::generate(&c.env);
     let bob = Address::generate(&c.env);
 
-    // Alice has 0 balance, delegates to Bob — no voting power moves
+    // Alice has 0 balance, delegates to Bob - no voting power moves
     c.gov.delegate(&alice, &bob);
     assert_eq!(c.gov.delegates(&alice), bob);
     assert_eq!(c.gov.get_votes(&bob), 0);
 
-    // Later, mint to Alice → voting power goes to Bob
+    // Later, mint to Alice ? voting power goes to Bob
     c.mint(&alice, 500);
     assert_eq!(c.gov.get_votes(&bob), 500);
     assert_eq!(c.gov.get_votes(&alice), 0);
@@ -313,7 +314,7 @@ fn test_multiple_delegators() {
     assert_eq!(c.gov.get_votes(&bob), 0);
 }
 
-// ── Checkpoints & historical voting power ─────────────────────────────────
+// ?? Checkpoints & historical voting power ?????????????????????????????????
 
 #[test]
 fn test_get_past_votes_basic() {
@@ -323,7 +324,7 @@ fn test_get_past_votes_basic() {
 
     let ledger_0 = c.env.ledger().sequence();
 
-    // Mint at ledger_0 → Alice has 1_000 voting power (self-delegated)
+    // Mint at ledger_0 ? Alice has 1_000 voting power (self-delegated)
     c.mint(&alice, 1_000);
 
     // Advance ledger
@@ -340,7 +341,7 @@ fn test_get_past_votes_basic() {
     assert_eq!(c.gov.get_past_votes(&alice, &ledger_0), 1_000);
     // At ledger_0 + 5: still 1_000 (before delegation)
     assert_eq!(c.gov.get_past_votes(&alice, &(ledger_0 + 5)), 1_000);
-    // At ledger_0 + 10: Alice delegated to Bob → Alice has 0 votes
+    // At ledger_0 + 10: Alice delegated to Bob ? Alice has 0 votes
     assert_eq!(c.gov.get_past_votes(&alice, &(ledger_0 + 10)), 0);
     // At ledger_0 + 10: Bob received 1_000 votes
     assert_eq!(c.gov.get_past_votes(&bob, &(ledger_0 + 10)), 1_000);
@@ -356,7 +357,7 @@ fn test_get_past_votes_before_checkpoint() {
     c.env.ledger().set_sequence_number(5);
     c.mint(&alice, 1_000);
 
-    // Query at ledger 2 (before any checkpoint) → 0
+    // Query at ledger 2 (before any checkpoint) ? 0
     assert_eq!(c.gov.get_past_votes(&alice, &2), 0);
 }
 
@@ -422,7 +423,7 @@ fn test_get_past_total_supply_future_ledger_rejected() {
     assert_eq!(result, Err(Ok(GovTokenError::FutureLedger)));
 }
 
-// ── Voting power with transfer across ledgers ──────────────────────────────
+// ?? Voting power with transfer across ledgers ??????????????????????????????
 
 #[test]
 fn test_transfer_across_ledgers_updates_past_votes() {
@@ -447,7 +448,7 @@ fn test_transfer_across_ledgers_updates_past_votes() {
     assert_eq!(c.gov.get_past_votes(&bob, &(ledger_0 + 10)), 300);
 }
 
-// ── Checkpoint TTL ─────────────────────────────────────────────────────────
+// ?? Checkpoint TTL ?????????????????????????????????????????????????????????
 
 #[test]
 fn test_checkpoint_ttl_extended() {
