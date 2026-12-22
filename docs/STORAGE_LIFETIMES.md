@@ -27,10 +27,12 @@ times (cadence math is documented in the shared crate).
 
 | Entry | Type | Written by | Refresh point |
 |---|---|---|---|
-| `Factory` (signers, wasm hashes, version, pause, fee config) | instance | `initialize`, `pause`, `unpause`, `set_fee_to`, `set_fee_to_setter`, `propose_upgrade`, `execute_upgrade`, `cancel_upgrade` | every write (`storage::extend_instance_ttl`) |
+| `Factory` (signers, pair/LP wasm hashes, version, pause, fee config) | instance | `initialize`, `pause`, `unpause`, `set_fee_to`, `set_fee_to_setter`, `propose_upgrade`, `execute_upgrade`, `cancel_upgrade`, `execute_wasm_hashes` | every write (`storage::extend_instance_ttl`) |
 | `Pair(t0, t1)` registry | instance | `create_pair` | `create_pair` |
 | `PairList`, `TotalPairs` | instance | `create_pair` | `create_pair` |
 | `PendingUpgrade` | instance | `propose_upgrade`, `cancel_upgrade` | `propose_upgrade` |
+| `PendingWasmHashes` | instance | `propose_wasm_hashes`, `execute_wasm_hashes`, `cancel_wasm_hashes` | proposal and lifecycle calls |
+| `CurrentPairImplementationVersion`, `PairImplementationVersion(pair)` | instance | `execute_wasm_hashes`, `create_pair` | hash execution and pair creation |
 | `PairFeeOverride(pair)` | instance | `set_pair_fee` | `set_pair_fee` |
 | `PairFrozen(pair)` | instance | `freeze_pair`, `unfreeze_pair` | both (`storage::extend_instance_ttl`); entries are **removed** when unfrozen, so an unfreeze leaves no key behind |
 | `protocol_fee_balance` accumulator | instance | `deposit_protocol_fee` | `deposit_protocol_fee` |

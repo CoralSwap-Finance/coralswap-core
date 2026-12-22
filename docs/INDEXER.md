@@ -69,6 +69,14 @@ Emitted whenever a new liquidity pair is deployed:
 |---|---|---|---|---|
 | `upgrade_proposed` | `Symbol("upgrade_proposed")` | `new_wasm_hash: BytesN<32>` | `()` | Upgrade proposed by multisig. |
 | `upgraded` | `Symbol("upgraded")` | — | `()` | Contract WASM updated. |
+| `wasm_hashes_proposed` | `Symbol("wasm_hashes_proposed")` | — | `(old_pair_hash: BytesN<32>, old_lp_hash: BytesN<32>, new_pair_hash: BytesN<32>, new_lp_hash: BytesN<32>)` | Pair/LP WASM hash rotation proposed by multisig. |
+| `wasm_hashes_cancelled` | `Symbol("wasm_hashes_cancelled")` | — | `(old_pair_hash: BytesN<32>, old_lp_hash: BytesN<32>, new_pair_hash: BytesN<32>, new_lp_hash: BytesN<32>)` | Pending pair/LP WASM hash rotation cancelled by multisig. |
+| `wasm_hashes_executed` | `Symbol("wasm_hashes_executed")` | — | `(old_pair_hash: BytesN<32>, old_lp_hash: BytesN<32>, new_pair_hash: BytesN<32>, new_lp_hash: BytesN<32>)` | Pair/LP WASM hash rotation applied after the timelock. |
+
+`pair_implementation_version(pair)` returns the Factory-assigned implementation
+generation for a known pair (or `None` for an unknown address). The generation starts
+at 1 and increments after each executed hash rotation. Existing pairs retain their
+generation; new pairs receive the current one.
 
 ---
 

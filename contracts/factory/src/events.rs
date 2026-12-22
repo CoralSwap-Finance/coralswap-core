@@ -91,6 +91,60 @@ impl FactoryEvents {
         env.events().publish((soroban_sdk::symbol_short!("upgraded"),), new_version);
     }
 
+    pub fn wasm_hashes_proposed(
+        env: &Env,
+        old_pair_hash: &soroban_sdk::BytesN<32>,
+        old_lp_hash: &soroban_sdk::BytesN<32>,
+        new_pair_hash: &soroban_sdk::BytesN<32>,
+        new_lp_hash: &soroban_sdk::BytesN<32>,
+    ) {
+        env.events().publish(
+            (soroban_sdk::Symbol::new(env, "wasm_hashes_proposed"),),
+            (
+                old_pair_hash.clone(),
+                old_lp_hash.clone(),
+                new_pair_hash.clone(),
+                new_lp_hash.clone(),
+            ),
+        );
+    }
+
+    pub fn wasm_hashes_cancelled(
+        env: &Env,
+        old_pair_hash: &soroban_sdk::BytesN<32>,
+        old_lp_hash: &soroban_sdk::BytesN<32>,
+        new_pair_hash: &soroban_sdk::BytesN<32>,
+        new_lp_hash: &soroban_sdk::BytesN<32>,
+    ) {
+        env.events().publish(
+            (soroban_sdk::Symbol::new(env, "wasm_hashes_cancelled"),),
+            (
+                old_pair_hash.clone(),
+                old_lp_hash.clone(),
+                new_pair_hash.clone(),
+                new_lp_hash.clone(),
+            ),
+        );
+    }
+
+    pub fn wasm_hashes_executed(
+        env: &Env,
+        old_pair_hash: &soroban_sdk::BytesN<32>,
+        old_lp_hash: &soroban_sdk::BytesN<32>,
+        new_pair_hash: &soroban_sdk::BytesN<32>,
+        new_lp_hash: &soroban_sdk::BytesN<32>,
+    ) {
+        env.events().publish(
+            (soroban_sdk::Symbol::new(env, "wasm_hashes_executed"),),
+            (
+                old_pair_hash.clone(),
+                old_lp_hash.clone(),
+                new_pair_hash.clone(),
+                new_lp_hash.clone(),
+            ),
+        );
+    }
+
     pub fn fee_to_set(env: &Env, new_fee_to: &Option<Address>) {
         env.events().publish((soroban_sdk::symbol_short!("fee_to"),), new_fee_to.clone());
     }
@@ -188,6 +242,9 @@ const _: () = assert!(is_convention_symbol("pair_fee"));
 const _: () = assert!(is_convention_symbol("protocol_fee_collected"));
 const _: () = assert!(is_convention_symbol("prop_qued"));
 const _: () = assert!(is_convention_symbol("prop_exec"));
+const _: () = assert!(is_convention_symbol("wasm_hashes_proposed"));
+const _: () = assert!(is_convention_symbol("wasm_hashes_cancelled"));
+const _: () = assert!(is_convention_symbol("wasm_hashes_executed"));
 // `#[contractevent]` derives the topic symbol from the struct name (snake
 // cased) rather than from a literal, so it cannot be caught by the emitters'
 // literals above — mirror the derived names here instead.

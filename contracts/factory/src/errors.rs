@@ -41,4 +41,12 @@ pub enum FactoryError {
     ProposalNotSucceeded = 24,
     /// The cross-contract execution of a queued proposal's payload failed.
     ProposalExecutionFailed = 25,
+    /// A pair/LP hash rotation proposal is already pending.
+    WasmHashesAlreadyPending = 26,
+    /// No pair/LP hash rotation proposal exists.
+    NoPendingWasmHashes = 27,
+    /// The pair/LP hash rotation delay has not elapsed.
+    WasmHashesTimelockNotExpired = 28,
+    /// The pair implementation generation cannot be incremented further.
+    PairImplementationVersionExhausted = 29,
 }

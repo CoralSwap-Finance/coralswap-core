@@ -15,7 +15,8 @@ use soroban_sdk::{Address, Env, Vec};
 /// | quorum      | 1 | 2 | 2 | 3 | 3 | 4 | 4 | 5 | 5 |  6 |
 ///
 /// Applies uniformly to every multisig-gated function: `pause`, `unpause`,
-/// `freeze_pair`, `unfreeze_pair`, `propose_upgrade`, `cancel_upgrade`.
+/// `freeze_pair`, `unfreeze_pair`, `propose_upgrade`, `cancel_upgrade`,
+/// `propose_wasm_hashes`, and `cancel_wasm_hashes`.
 ///
 /// The set of signers is fixed at `initialize`, so the threshold cannot be
 /// lowered by shrinking the set at runtime; the function is pure so that the
