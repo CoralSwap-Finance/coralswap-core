@@ -300,10 +300,11 @@ impl Factory {
         let total = pair_list.len();
 
         let start = offset;
-        let end = (offset + limit).min(total);
+        let end = offset.saturating_add(limit).min(total);
         if start < total {
             for i in start..end {
-                result.push_back(pair_list.get(i).unwrap());
+                let pair = pair_list.get(i).ok_or(FactoryError::PairNotFound)?;
+                result.push_back(pair);
             }
         }
         Ok(result)
