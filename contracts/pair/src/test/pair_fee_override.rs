@@ -32,6 +32,10 @@ impl MockFactory {
     pub fn set(env: Env, pair: Address, fee_bps: u32) {
         env.storage().instance().set(&(soroban_sdk::symbol_short!("ovr"), pair), &fee_bps);
     }
+
+    pub fn is_paused(_env: Env) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -186,6 +190,16 @@ fn swap_with_override_does_not_panic_even_when_factory_missing() {
 
     let fee = pair_client.get_current_fee_bps();
     assert_eq!(fee, 30, "must fall back to dynamic fee when factory unavailable");
+}
+
+// Issue #297: the legacy fee view must report the fee actually charged.
+#[test]
+fn get_current_fee_bps_returns_override_when_set() {
+    let h = setup_harness();
+    MockFactoryClient::new(&h.env, &h.factory).set(&h.pair, &50u32);
+
+    let pair_client = PairClient::new(&h.env, &h.pair);
+    assert_eq!(pair_client.get_current_fee_bps(), 50);
 }
 
 // Issue #350: Test that get_effective_fee_bps returns override-aware fee
