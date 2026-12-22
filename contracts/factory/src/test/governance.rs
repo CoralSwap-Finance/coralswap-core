@@ -36,8 +36,6 @@ const ALL: [Gov; 6] = [
 fn fresh(n: u32) -> (Env, FactoryClient<'static>, Vec<Address>) {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(Factory, ());
-    let client = FactoryClient::new(&env, &id);
 
     let mut signers = Vec::new(&env);
     for _ in 0..n {
@@ -45,7 +43,12 @@ fn fresh(n: u32) -> (Env, FactoryClient<'static>, Vec<Address>) {
     }
     let pair_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
     let lp_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
-    client.initialize(&signers, &pair_wasm, &pair_wasm, &lp_wasm, &Address::generate(&env));
+    let fee_setter = signers.get(0).unwrap();
+    let id = env.register(
+        Factory,
+        (signers.clone(), pair_wasm.clone(), pair_wasm, lp_wasm, fee_setter),
+    );
+    let client = FactoryClient::new(&env, &id);
     (env, client, signers)
 }
 
@@ -321,12 +324,20 @@ fn test_rejected_quorum_leaves_state_unchanged() {
 #[test]
 fn test_quorum_by_count_without_signatures_fails() {
     let env = Env::default(); // deliberately no mock_all_auths
-    let id = env.register(Factory, ());
-    let c = FactoryClient::new(&env, &id);
     let signers = Vec::from_array(&env, [Address::generate(&env)]);
     let pair_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
     let lp_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
-    c.initialize(&signers, &pair_wasm, &pair_wasm, &lp_wasm, &Address::generate(&env));
+    let id = env.register(
+        Factory,
+        (
+            signers.clone(),
+            pair_wasm.clone(),
+            pair_wasm,
+            lp_wasm,
+            signers.get(0).unwrap(),
+        ),
+    );
+    let c = FactoryClient::new(&env, &id);
 
     assert!(c.try_pause(&signers).is_err(), "unsigned quorum must not pause");
     assert!(!c.is_paused());

@@ -53,17 +53,20 @@ impl Ctx {
         // Initialization is fixture work, not the thing under test.
         env.mock_all_auths();
 
-        let factory_id = env.register(Factory, ());
-        let setter = Address::generate(&env);
         let signers = Vec::from_array(&env, [Address::generate(&env)]);
+        let setter = signers.get(0).unwrap();
         let empty_wasm = BytesN::from_array(&env, &[0u8; 32]);
+        let lp_wasm = BytesN::from_array(&env, &[1u8; 32]);
         let stranger = Address::generate(&env);
         let pair = Address::generate(&env);
         let token = Address::generate(&env);
         let recipient = Address::generate(&env);
 
+        let factory_id = env.register(
+            Factory,
+            (signers, empty_wasm.clone(), empty_wasm, lp_wasm, setter.clone()),
+        );
         let factory = FactoryClient::new(&env, &factory_id);
-        factory.initialize(&signers, &empty_wasm, &empty_wasm, &empty_wasm, &setter);
 
         Self { env, factory, factory_id, setter, stranger, pair, token, recipient }
     }

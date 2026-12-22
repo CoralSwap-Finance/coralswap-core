@@ -41,4 +41,6 @@ pub enum FactoryError {
     ProposalNotSucceeded = 24,
     /// The cross-contract execution of a queued proposal's payload failed.
     ProposalExecutionFailed = 25,
+    /// Pair and LP-token WASM hashes must refer to different contract code.
+    InvalidWasmHash = 26,
 }
