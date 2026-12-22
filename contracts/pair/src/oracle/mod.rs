@@ -116,9 +116,23 @@ impl OracleState {
 /// previous pair always holds the authoritative value, which removed the
 /// possibility of a caller silently dropping an update on the floor.
 ///
-/// This is still not wired into any pair entry point — that is #271. Until then
+/// This is still not wired into any pair entry point - that is #271. Until then
 /// it is reachable only from tests, and the accumulators it maintains are
 /// honestly scoped to the oracle rather than advertised as pool state.
+///
+/// # Overflow and Wrap Horizon (#331)
+/// `price_a_cumulative` and `price_b_cumulative` are signed `i128` accumulators
+/// (`i128::MAX = 2^127 - 1`, ~1.70e38) updated via `wrapping_add` / `wrapping_mul`.
+/// With integer ratios `reserve_b / reserve_a` and `~6.31e6` ledgers/year:
+/// - Balanced 1:1 pair (`ratio = 1`): wraps after `~1.70e38` ledgers (`~2.70e31` years).
+/// - 1:100 pair (`ratio = 100`): wraps after `~1.70e36` ledgers (`~2.70e29` years).
+/// - Extreme 1:10^14 pair (`ratio = 1e14`): wraps after `~1.70e24` ledgers (`~2.70e17` years).
+///
+/// When a wrap across `i128::MAX -> i128::MIN` does occur, [`consult_twap`] uses
+/// two's-complement `wrapping_sub`, which recovers the exact positive delta as
+/// long as the window's true cumulative delta fits in `i128` (`<= i128::MAX`).
+/// Off-chain consumers must also use wrapping subtraction; naive `latest - start`
+/// across a wrap produces a large negative value. See `docs/ORACLE_WRAP_ANALYSIS.md`.
 ///
 /// No-op when either reserve is zero (the price is undefined) or when no time
 /// has elapsed.
