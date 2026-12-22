@@ -148,7 +148,7 @@ pub fn is_pair(env: &Env, pair: &Address) -> bool {
     // Fallback: check pair_list for backwards compatibility or tests
     let pair_list = get_pair_list(env);
     for i in 0..pair_list.len() {
-        if pair_list.get(i).unwrap() == *pair {
+        if pair_list.get(i).as_ref() == Some(pair) {
             return true;
         }
     }

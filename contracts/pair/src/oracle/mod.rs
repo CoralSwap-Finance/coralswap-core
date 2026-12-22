@@ -160,7 +160,8 @@ pub fn consult_twap(env: &Env, window_ledgers: u32) -> Result<(i128, i128), Orac
     let len = oracle_state.len();
 
     // If the oldest observation is newer than our target, the window is too short.
-    let (oldest_ledger, oldest_a, oldest_b) = oracle_state.sample(0).unwrap();
+    let (oldest_ledger, oldest_a, oldest_b) =
+        oracle_state.sample(0).ok_or(OracleError::WindowTooShort)?;
     if oldest_ledger > target {
         return Err(OracleError::WindowTooShort);
     }
@@ -169,7 +170,7 @@ pub fn consult_twap(env: &Env, window_ledgers: u32) -> Result<(i128, i128), Orac
     let (mut end_ledger, mut end_a, mut end_b) = (oldest_ledger, oldest_a, oldest_b);
 
     for i in 0..len {
-        let (l, a, b) = oracle_state.sample(i).unwrap();
+        let (l, a, b) = oracle_state.sample(i).ok_or(OracleError::WindowTooShort)?;
         if l <= target {
             start_ledger = l;
             start_a = a;
@@ -205,7 +206,8 @@ pub fn consult_twap(env: &Env, window_ledgers: u32) -> Result<(i128, i128), Orac
     // A TWAP is the change in cumulative price over the change in time, so the
     // most recent sample is the "now" endpoint; only the start needs
     // interpolation against the requested target ledger.
-    let (latest_ledger, latest_a, latest_b) = oracle_state.newest().unwrap();
+    let (latest_ledger, latest_a, latest_b) =
+        oracle_state.newest().ok_or(OracleError::WindowTooShort)?;
 
     if latest_ledger < target + window_ledgers as u64 {
         return Err(OracleError::WindowTooShort);

@@ -173,9 +173,11 @@ impl Router {
             }
         }
 
-        // 2) 2-hop routes: token_in → hub → token_out
+        // 2) 2-hop routes: token_in -> hub -> token_out
         for i in 0..hubs.len() {
-            let hub = hubs.get(i).unwrap();
+            let Some(hub) = hubs.get(i) else {
+                continue;
+            };
             if hub == token_in || hub == token_out {
                 continue;
             }
@@ -208,8 +210,12 @@ impl Router {
                 if i == j {
                     continue;
                 }
-                let hub_i = hubs.get(i).unwrap();
-                let hub_j = hubs.get(j).unwrap();
+                let Some(hub_i) = hubs.get(i) else {
+                    continue;
+                };
+                let Some(hub_j) = hubs.get(j) else {
+                    continue;
+                };
                 if hub_i == token_in
                     || hub_i == token_out
                     || hub_j == token_in
