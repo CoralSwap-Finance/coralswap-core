@@ -17,7 +17,7 @@ mod limit_order_integration;
 use errors::RouterError;
 use events::RouterEvents;
 use helpers::{
-    compute_optimal_amounts, get_amount_in, get_amount_out, get_pair_address,
+    compute_optimal_amounts, ensure_factory_not_paused, get_amount_in, get_amount_out, get_pair_address,
     get_pair_reserves_and_fee, get_path_amounts_out, get_path_minimums, get_path_price_impact_bps,
     sort_tokens, FactoryClient, PairClient,
 };
@@ -302,6 +302,7 @@ impl Router {
         }
 
         let factory = get_factory(&env).ok_or(RouterError::PairNotFound)?;
+        ensure_factory_not_paused(&env, &factory)?;
         let amounts = get_path_amounts_out(&env, &factory, &path, amount_in)?;
         let final_out = amounts.get(amounts.len() - 1).unwrap();
 
@@ -425,6 +426,7 @@ impl Router {
         }
 
         let factory = get_factory(&env).ok_or(RouterError::PairNotFound)?;
+        ensure_factory_not_paused(&env, &factory)?;
 
         // Walk backwards: compute required input for each hop from final output
         let mut required = Vec::new(&env);
@@ -541,6 +543,7 @@ impl Router {
 
         // Get factory address
         let factory = get_factory(&env).ok_or(RouterError::PairNotFound)?;
+        ensure_factory_not_paused(&env, &factory)?;
 
         // Get pair address from factory (factory also sorts tokens internally)
         let pair_address = get_pair_address(&env, &factory, &token_0, &token_1)?;
@@ -806,6 +809,7 @@ impl Router {
 
         // Get factory address
         let factory = get_factory(&env).ok_or(RouterError::PairNotFound)?;
+        ensure_factory_not_paused(&env, &factory)?;
 
         // Get pair address
         let pair_address = get_pair_address(&env, &factory, &token_0, &token_1)?;

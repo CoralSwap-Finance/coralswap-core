@@ -9,6 +9,7 @@ pub trait FactoryInterface {
     fn create_pair(env: Env, token_a: Address, token_b: Address) -> Address;
     fn fee_to_setter(env: Env) -> Option<Address>;
     fn is_pair(env: Env, pair: Address) -> bool;
+    fn is_paused(env: Env) -> bool;
 }
 
 #[contractclient(name = "PairClient")]
@@ -145,6 +146,14 @@ pub fn compute_optimal_amounts(
         }
 
         Ok((amount_a_optimal, amount_b_desired))
+    }
+}
+
+/// Reject state-changing router operations while the factory circuit breaker is active.
+pub fn ensure_factory_not_paused(env: &Env, factory: &Address) -> Result<(), RouterError> {
+    match FactoryClient::new(env, factory).try_is_paused() {
+        Ok(Ok(false)) => Ok(()),
+        _ => Err(RouterError::InternalError),
     }
 }
 
