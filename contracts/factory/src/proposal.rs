@@ -32,6 +32,14 @@ pub fn create_proposal(
     };
     storage::set_proposal(env, &proposal);
     storage::set_proposal_count(env, id + 1);
+    crate::events::FactoryEvents::proposal_created(
+        env,
+        id,
+        &proposal.target,
+        &proposal.function,
+        &proposal.args,
+        proposal.proposed_at_ledger,
+    );
     Ok(id)
 }
 

@@ -1,49 +1,202 @@
-use soroban_sdk::{contractevent, Address, Env};
+use soroban_sdk::{
+    contractevent, contracttype, Address, BytesN, Env, Symbol, Val, Vec,
+};
 
-/// Emitted by `Factory::freeze_pair` the moment a pool is halted.
-///
-/// Declared with `#[contractevent]` (the migration target of `publish`, see
-/// below) because the payload is a named record rather than an anonymous
-/// tuple: indexers need `pair` for filtering, and `by` / `ledger` to reconstruct
-/// an incident timeline without a second call.
-///
-/// - Topics: `("pair_frozen_event", pair)`
-/// - Data: map `{ by: Address, ledger: u32 }`
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AuthorityKind {
+    Setter,
+    Multisig,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct Initialized {
+    pub signers: Vec<Address>,
+    pub pair_wasm_hash: BytesN<32>,
+    pub concentrated_pair_wasm_hash: BytesN<32>,
+    pub lp_token_wasm_hash: BytesN<32>,
+    pub fee_to_setter: Address,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct PairCreated {
+    #[topic]
+    pub token_a: Address,
+    #[topic]
+    pub token_b: Address,
+    pub pair: Address,
+    pub pair_index: u32,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct Paused {
+    pub authority_kind: AuthorityKind,
+    pub signers: Vec<Address>,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct Unpaused {
+    pub authority_kind: AuthorityKind,
+    pub signers: Vec<Address>,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct Sync {
+    pub paused: bool,
+    pub pair_count: u32,
+}
+
 #[contractevent]
 #[derive(Clone)]
 pub struct PairFrozenEvent {
-    /// The pair contract that was frozen.
     #[topic]
     pub pair: Address,
-    /// The factory admin (`fee_to_setter`) that authorized the freeze.
-    pub by: Address,
-    /// Ledger sequence at which the freeze took effect.
+    pub authority_kind: AuthorityKind,
+    pub signers: Vec<Address>,
     pub ledger: u32,
 }
 
-/// Emitted by `Factory::unfreeze_pair`; the mirror of [`PairFrozenEvent`].
-///
-/// - Topics: `("pair_unfrozen_event", pair)`
-/// - Data: map `{ by: Address, ledger: u32 }`
 #[contractevent]
 #[derive(Clone)]
 pub struct PairUnfrozenEvent {
-    /// The pair contract that was unfrozen.
     #[topic]
     pub pair: Address,
-    /// The factory admin (`fee_to_setter`) that authorized the unfreeze.
-    pub by: Address,
-    /// Ledger sequence at which the unfreeze took effect.
+    pub authority_kind: AuthorityKind,
+    pub signers: Vec<Address>,
+    pub ledger: u32,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct FeeToSet {
+    pub fee_to: Option<Address>,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct ProtocolFeeUpdated {
+    pub old_fee_to: Option<Address>,
+    pub new_fee_to: Option<Address>,
+    pub old_fee_bps: u32,
+    pub new_fee_bps: u32,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct FeeToSetterChanged {
+    pub old_setter: Address,
+    pub new_setter: Address,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct PairFeeOverrideSet {
+    #[topic]
+    pub pair: Address,
+    pub old_fee_bps: u32,
+    pub new_fee_bps: u32,
+    pub ledger: u32,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct PairLpTokenPauseChanged {
+    #[topic]
+    pub pair: Address,
+    pub setter: Address,
+    pub paused: bool,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct PairStaleThresholdChanged {
+    #[topic]
+    pub pair: Address,
+    pub setter: Address,
+    pub threshold: u32,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct ProtocolFeeCollected {
+    #[topic]
+    pub token: Address,
+    pub amount: i128,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct UpgradeProposed {
+    #[topic]
+    pub new_wasm_hash: BytesN<32>,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct UpgradeExecuted {
+    pub new_version: u32,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct UpgradeCancelled {
+    #[topic]
+    pub wasm_hash: BytesN<32>,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct ProposalCreated {
+    pub id: u32,
+    pub target: Address,
+    pub function: Symbol,
+    pub args: Vec<Val>,
+    pub proposed_at_ledger: u32,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct ProposalQueued {
+    pub id: u32,
+    pub target: Address,
+    pub queued_at_ledger: u32,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct ProposalExecuted {
+    pub id: u32,
+    pub target: Address,
     pub ledger: u32,
 }
 
 #[allow(dead_code)]
 pub struct FactoryEvents;
 
-// `deprecated`: Events::publish is superseded by the #[contractevent] macro;
-// migration pending.
-#[allow(dead_code, deprecated)]
 impl FactoryEvents {
+    pub fn initialized(
+        env: &Env,
+        signers: &Vec<Address>,
+        pair_wasm_hash: &BytesN<32>,
+        concentrated_pair_wasm_hash: &BytesN<32>,
+        lp_token_wasm_hash: &BytesN<32>,
+        fee_to_setter: &Address,
+    ) {
+        Initialized {
+            signers: signers.clone(),
+            pair_wasm_hash: pair_wasm_hash.clone(),
+            concentrated_pair_wasm_hash: concentrated_pair_wasm_hash.clone(),
+            lp_token_wasm_hash: lp_token_wasm_hash.clone(),
+            fee_to_setter: fee_to_setter.clone(),
+        }
+        .publish(env);
+    }
+
     pub fn pair_created(
         env: &Env,
         token_a: &Address,
@@ -51,69 +204,93 @@ impl FactoryEvents {
         pair: &Address,
         pair_index: u32,
     ) {
-        let topics = (soroban_sdk::symbol_short!("created"), token_a.clone(), token_b.clone());
-        env.events().publish(topics, (pair.clone(), pair_index));
+        PairCreated {
+            token_a: token_a.clone(),
+            token_b: token_b.clone(),
+            pair: pair.clone(),
+            pair_index,
+        }
+        .publish(env);
     }
 
-    pub fn paused(env: &Env) {
-        env.events().publish((soroban_sdk::symbol_short!("paused"),), ());
+    pub fn paused(env: &Env, signers: &Vec<Address>) {
+        Paused { authority_kind: AuthorityKind::Multisig, signers: signers.clone() }.publish(env);
     }
 
-    pub fn unpaused(env: &Env) {
-        env.events().publish((soroban_sdk::symbol_short!("unpaused"),), ());
+    pub fn unpaused(env: &Env, signers: &Vec<Address>) {
+        Unpaused { authority_kind: AuthorityKind::Multisig, signers: signers.clone() }.publish(env);
     }
 
-    pub fn resumed(env: &Env) {
-        env.events().publish((soroban_sdk::symbol_short!("resumed"),), ());
-    }
-
-    /// Emits a heartbeat sync event for indexers with current pause state and pair count.
     pub fn sync(env: &Env, paused: bool, pair_count: u32) {
-        env.events().publish((soroban_sdk::symbol_short!("sync"),), (paused, pair_count));
+        Sync { paused, pair_count }.publish(env);
     }
 
-    pub fn pair_frozen(env: &Env, pair: &Address, by: &Address, ledger: u32) {
-        PairFrozenEvent { pair: pair.clone(), by: by.clone(), ledger }.publish(env);
+    pub fn pair_frozen(
+        env: &Env,
+        pair: &Address,
+        authority_kind: AuthorityKind,
+        signers: &Vec<Address>,
+        ledger: u32,
+    ) {
+        PairFrozenEvent {
+            pair: pair.clone(),
+            authority_kind,
+            signers: signers.clone(),
+            ledger,
+        }
+        .publish(env);
     }
 
-    pub fn pair_unfrozen(env: &Env, pair: &Address, by: &Address, ledger: u32) {
-        PairUnfrozenEvent { pair: pair.clone(), by: by.clone(), ledger }.publish(env);
+    pub fn pair_unfrozen(env: &Env, pair: &Address, signers: &Vec<Address>, ledger: u32) {
+        PairUnfrozenEvent {
+            pair: pair.clone(),
+            authority_kind: AuthorityKind::Multisig,
+            signers: signers.clone(),
+            ledger,
+        }
+        .publish(env);
     }
 
-    pub fn upgrade_proposed(env: &Env, new_wasm_hash: &[u8; 32]) {
-        env.events().publish(
-            (soroban_sdk::symbol_short!("prop_upg"),),
-            soroban_sdk::BytesN::from_array(env, new_wasm_hash),
-        );
+    pub fn upgrade_proposed(env: &Env, new_wasm_hash: &BytesN<32>) {
+        UpgradeProposed { new_wasm_hash: new_wasm_hash.clone() }.publish(env);
     }
 
     pub fn upgrade_executed(env: &Env, new_version: u32) {
-        env.events().publish((soroban_sdk::symbol_short!("upgraded"),), new_version);
+        UpgradeExecuted { new_version }.publish(env);
     }
 
-    pub fn fee_to_set(env: &Env, new_fee_to: &Option<Address>) {
-        env.events().publish((soroban_sdk::symbol_short!("fee_to"),), new_fee_to.clone());
+    pub fn upgrade_cancelled(env: &Env, wasm_hash: &BytesN<32>) {
+        UpgradeCancelled { wasm_hash: wasm_hash.clone() }.publish(env);
     }
 
-    pub fn fee_to_setter_set(env: &Env, new_setter: &Address) {
-        env.events().publish((soroban_sdk::symbol_short!("setter"),), new_setter.clone());
+    pub fn fee_to_set(env: &Env, fee_to: &Option<Address>) {
+        FeeToSet { fee_to: fee_to.clone() }.publish(env);
+    }
+
+    pub fn fee_to_setter_changed(env: &Env, old_setter: &Address, new_setter: &Address) {
+        FeeToSetterChanged {
+            old_setter: old_setter.clone(),
+            new_setter: new_setter.clone(),
+        }
+        .publish(env);
     }
 
     pub fn protocol_fee_updated(
         env: &Env,
+        old_fee_to: &Option<Address>,
+        new_fee_to: &Option<Address>,
         old_fee_bps: u32,
         new_fee_bps: u32,
-        fee_to: &Option<Address>,
     ) {
-        env.events().publish(
-            (soroban_sdk::symbol_short!("fee_upd"),),
-            (old_fee_bps, new_fee_bps, fee_to.clone()),
-        );
+        ProtocolFeeUpdated {
+            old_fee_to: old_fee_to.clone(),
+            new_fee_to: new_fee_to.clone(),
+            old_fee_bps,
+            new_fee_bps,
+        }
+        .publish(env);
     }
 
-    /// Emitted by `Factory::set_pair_fee` whenever a per-pair fee override is
-    /// installed or updated (issue #132). `ledger` is the current ledger
-    /// sequence at the time the override took effect.
     pub fn pair_fee_override_set(
         env: &Env,
         pair: &Address,
@@ -121,44 +298,64 @@ impl FactoryEvents {
         new_fee_bps: u32,
         ledger: u32,
     ) {
-        env.events().publish(
-            (soroban_sdk::symbol_short!("pair_fee"), pair.clone()),
-            (old_fee_bps, new_fee_bps, ledger),
-        );
+        PairFeeOverrideSet {
+            pair: pair.clone(),
+            old_fee_bps,
+            new_fee_bps,
+            ledger,
+        }
+        .publish(env);
     }
 
-    /// Emitted when a successful proposal is placed into the timelock queue.
-    ///
-    /// Topic: `("prop_queued",)`
-    /// Data: `(id: u32, target: Address, queued_at_ledger: u32)`
+    pub fn pair_lp_token_pause_changed(
+        env: &Env,
+        pair: &Address,
+        setter: &Address,
+        paused: bool,
+    ) {
+        PairLpTokenPauseChanged { pair: pair.clone(), setter: setter.clone(), paused }.publish(env);
+    }
+
+    pub fn pair_stale_threshold_changed(
+        env: &Env,
+        pair: &Address,
+        setter: &Address,
+        threshold: u32,
+    ) {
+        PairStaleThresholdChanged { pair: pair.clone(), setter: setter.clone(), threshold }
+            .publish(env);
+    }
+
+    pub fn protocol_fee_collected(env: &Env, token: &Address, amount: i128) {
+        ProtocolFeeCollected { token: token.clone(), amount }.publish(env);
+    }
+
+    pub fn proposal_created(
+        env: &Env,
+        id: u32,
+        target: &Address,
+        function: &Symbol,
+        args: &Vec<Val>,
+        proposed_at_ledger: u32,
+    ) {
+        ProposalCreated {
+            id,
+            target: target.clone(),
+            function: function.clone(),
+            args: args.clone(),
+            proposed_at_ledger,
+        }
+        .publish(env);
+    }
+
     pub fn proposal_queued(env: &Env, id: u32, target: &Address, queued_at_ledger: u32) {
-        env.events().publish(
-            (soroban_sdk::symbol_short!("prop_qued"),),
-            (id, target.clone(), queued_at_ledger),
-        );
+        ProposalQueued { id, target: target.clone(), queued_at_ledger }.publish(env);
     }
 
-    /// Emitted when a queued proposal is successfully executed after the timelock.
-    ///
-    /// Topic: `("prop_exec",)`
-    /// Data: `(id: u32, target: Address, ledger: u32)`
     pub fn proposal_executed(env: &Env, id: u32, target: &Address, ledger: u32) {
-        env.events()
-            .publish((soroban_sdk::symbol_short!("prop_exec"),), (id, target.clone(), ledger));
+        ProposalExecuted { id, target: target.clone(), ledger }.publish(env);
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────
-// Compile-time naming-convention checks (issue #382).
-//
-// Every emitted topic symbol must be lowercase snake_case. Names of ≤ 9
-// chars are emitted via `symbol_short!` (the macro itself enforces the
-// length limit); longer names use the full snake_case spelling via
-// `Symbol::new`. The list below mirrors every literal used by the emitters
-// above (plus the `protocol_fee_collected` topic emitted inline in lib.rs)
-// — when a symbol is added or renamed, update it here so the build fails
-// if the convention is broken. See docs/NAMING_CONVENTIONS.md.
-// ─────────────────────────────────────────────────────────────────────────
 
 const fn is_convention_symbol(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -176,20 +373,23 @@ const fn is_convention_symbol(name: &str) -> bool {
     true
 }
 
-const _: () = assert!(is_convention_symbol("created"));
+const _: () = assert!(is_convention_symbol("initialized"));
+const _: () = assert!(is_convention_symbol("pair_created"));
 const _: () = assert!(is_convention_symbol("paused"));
 const _: () = assert!(is_convention_symbol("unpaused"));
-const _: () = assert!(is_convention_symbol("prop_upg"));
-const _: () = assert!(is_convention_symbol("upgraded"));
-const _: () = assert!(is_convention_symbol("fee_to"));
-const _: () = assert!(is_convention_symbol("setter"));
-const _: () = assert!(is_convention_symbol("fee_upd"));
-const _: () = assert!(is_convention_symbol("pair_fee"));
-const _: () = assert!(is_convention_symbol("protocol_fee_collected"));
-const _: () = assert!(is_convention_symbol("prop_qued"));
-const _: () = assert!(is_convention_symbol("prop_exec"));
-// `#[contractevent]` derives the topic symbol from the struct name (snake
-// cased) rather than from a literal, so it cannot be caught by the emitters'
-// literals above — mirror the derived names here instead.
+const _: () = assert!(is_convention_symbol("sync"));
 const _: () = assert!(is_convention_symbol("pair_frozen_event"));
 const _: () = assert!(is_convention_symbol("pair_unfrozen_event"));
+const _: () = assert!(is_convention_symbol("fee_to_set"));
+const _: () = assert!(is_convention_symbol("protocol_fee_updated"));
+const _: () = assert!(is_convention_symbol("fee_to_setter_changed"));
+const _: () = assert!(is_convention_symbol("pair_fee_override_set"));
+const _: () = assert!(is_convention_symbol("pair_lp_token_pause_changed"));
+const _: () = assert!(is_convention_symbol("pair_stale_threshold_changed"));
+const _: () = assert!(is_convention_symbol("protocol_fee_collected"));
+const _: () = assert!(is_convention_symbol("upgrade_proposed"));
+const _: () = assert!(is_convention_symbol("upgrade_executed"));
+const _: () = assert!(is_convention_symbol("upgrade_cancelled"));
+const _: () = assert!(is_convention_symbol("proposal_created"));
+const _: () = assert!(is_convention_symbol("proposal_queued"));
+const _: () = assert!(is_convention_symbol("proposal_executed"));

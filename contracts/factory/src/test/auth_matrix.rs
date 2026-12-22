@@ -55,7 +55,7 @@ impl Ctx {
 
         let factory_id = env.register(Factory, ());
         let setter = Address::generate(&env);
-        let signers = Vec::from_array(&env, [Address::generate(&env)]);
+        let signers = Vec::from_array(&env, [setter.clone()]);
         let empty_wasm = BytesN::from_array(&env, &[0u8; 32]);
         let stranger = Address::generate(&env);
         let pair = Address::generate(&env);
