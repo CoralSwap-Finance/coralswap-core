@@ -127,6 +127,19 @@ fn ensure_not_frozen(env: &Env) -> Result<(), PairError> {
     Ok(())
 }
 
+/// Reject operations while the factory-level emergency circuit breaker is active.
+///
+/// This is checked at each state-changing pair entry point rather than cached,
+/// so a factory pause takes effect for every pair immediately. A failed factory
+/// read is treated as paused (fail closed) so wiring failure cannot bypass it.
+fn ensure_factory_not_paused(env: &Env) -> Result<(), PairError> {
+    let state = get_pair_state(env).ok_or(PairError::NotInitialized)?;
+    match FactoryClient::new(env, &state.factory).try_is_paused() {
+        Ok(Ok(false)) => Ok(()),
+        _ => Err(PairError::ContractPaused),
+    }
+}
+
 /// Version of the fee model reported by `Pair::get_fee_state`.
 ///
 /// Version 1: every fee value is an integer number of basis points
@@ -247,6 +260,7 @@ impl Pair {
 
         // A frozen pool accepts no deposits at all (incident response).
         ensure_not_frozen(&env)?;
+        ensure_factory_not_paused(&env)?;
 
         let mut state = get_pair_state(&env).ok_or(PairError::NotInitialized)?;
         let contract = env.current_contract_address();
@@ -377,6 +391,7 @@ impl Pair {
 
         // A frozen pool refuses the deposit and the internal swap leg alike.
         ensure_not_frozen(&env)?;
+        ensure_factory_not_paused(&env)?;
 
         // ── 1. Load state ────────────────────────────────────────────────────
         let state = get_pair_state(&env).ok_or(PairError::NotInitialized)?;
@@ -564,6 +579,7 @@ impl Pair {
         from.require_auth();
 
         let _guard = reentrancy::ReentrancyGuard::acquire(&env)?;
+        ensure_factory_not_paused(&env)?;
 
         let state = get_pair_state(&env).ok_or(PairError::NotInitialized)?;
         let contract = env.current_contract_address();
@@ -614,8 +630,9 @@ impl Pair {
 
         let _guard = reentrancy::ReentrancyGuard::acquire(&env)?;
 
-        // Deliberately open while the pool is frozen: a proportional exit moves
-        // no price, and LPs must always be able to withdraw (see `set_frozen`).
+        // Local freezes may allow proportional exits, but the factory emergency
+        // pause blocks all liquidity movement, including burns.
+        ensure_factory_not_paused(&env)?;
 
         let mut state = get_pair_state(&env).ok_or(PairError::NotInitialized)?;
         let contract = env.current_contract_address();
@@ -721,6 +738,7 @@ impl Pair {
 
         // A frozen pool releases no reserves (incident response).
         ensure_not_frozen(&env)?;
+        ensure_factory_not_paused(&env)?;
 
         let mut state = get_pair_state(&env).ok_or(PairError::NotInitialized)?;
         let fee_state = get_fee_state(&env).ok_or(PairError::NotInitialized)?;
@@ -880,6 +898,7 @@ impl Pair {
         // A frozen pool trades nothing (incident response). Checked here rather
         // than in `swap_inner` so each operation pays for exactly one read.
         ensure_not_frozen(&env)?;
+        ensure_factory_not_paused(&env)?;
         Self::swap_inner(&env, amount_a_out, amount_b_out, &to)
     }
 
@@ -903,6 +922,7 @@ impl Pair {
         // freeze is an incident halt, and a caller that reaches this entry
         // point while frozen must be told so.
         ensure_not_frozen(&env)?;
+        ensure_factory_not_paused(&env)?;
         flash_loan::execute_flash_loan(&env, &receiver, amount_a, amount_b, &data)?;
         Self::extend_instance_ttl(&env);
         Ok(())
@@ -1021,6 +1041,7 @@ impl Pair {
     /// donation recognized as reserves before the next swap.
     pub fn sync(env: Env) -> Result<(), PairError> {
         let _guard = reentrancy::ReentrancyGuard::acquire(&env)?;
+        ensure_factory_not_paused(&env)?;
         let mut state = get_pair_state(&env).ok_or(PairError::NotInitialized)?;
         let contract = env.current_contract_address();
 
