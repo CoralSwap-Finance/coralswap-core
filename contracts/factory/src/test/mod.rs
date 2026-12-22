@@ -450,9 +450,31 @@ mod factory_tests {
         // Create (A, B).
         client.create_pair(&token_a, &token_b);
 
-        // Attempt (B, A) — canonical sort means this is the same pair.
+        // Attempt (B, A) - canonical sort means this is the same pair.
         let result = client.try_create_pair(&token_b, &token_a);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_create_pair_duplicate_salt_reverts_without_dangling_storage() {
+        let (_env, client, token_a, token_b, _, _, _) = setup_env();
+
+        let pair_addr = client.create_pair(&token_a, &token_b);
+        assert_eq!(client.all_pairs_length(), 1);
+        assert_eq!(client.derive_pair_address(&token_a, &token_b), Some(pair_addr.clone()));
+        assert_eq!(client.derive_pair_address(&token_b, &token_a), Some(pair_addr.clone()));
+
+        // Re-creating (A, B) or (B, A) hits the same canonical salt and must revert with PairExists.
+        let dup_same = client.try_create_pair(&token_a, &token_b);
+        assert_eq!(dup_same, Err(Ok(FactoryError::PairExists)));
+
+        let dup_reversed = client.try_create_pair(&token_b, &token_a);
+        assert_eq!(dup_reversed, Err(Ok(FactoryError::PairExists)));
+
+        // No dangling storage: pair count and mappings remain intact.
+        assert_eq!(client.all_pairs_length(), 1);
+        assert_eq!(client.get_pair(&token_a, &token_b), Some(pair_addr.clone()));
+        assert_eq!(client.get_pair(&token_b, &token_a), Some(pair_addr));
     }
 
     #[test]
