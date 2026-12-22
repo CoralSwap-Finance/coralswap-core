@@ -303,7 +303,9 @@ impl Factory {
         let end = (offset + limit).min(total);
         if start < total {
             for i in start..end {
-                result.push_back(pair_list.get(i).unwrap());
+                if let Some(addr) = pair_list.get(i) {
+                    result.push_back(addr);
+                }
             }
         }
         Ok(result)
