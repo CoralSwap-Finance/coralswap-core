@@ -415,3 +415,65 @@ fn consult_twap_boundary_insufficient_window() {
         );
     });
 }
+
+#[test]
+fn consult_twap_spanning_i128_wrap_recovers_exact_average() {
+    use crate::storage::{get_oracle_state, set_oracle_state};
+
+    let (env, contract_id) = setup_env();
+
+    env.as_contract(&contract_id, || {
+        env.ledger().with_mut(|l| l.sequence_number = 100);
+        let mut state = get_oracle_state(&env);
+        let start_a = i128::MAX - 50;
+        let start_b = i128::MAX - 10;
+        state.price_a_cumulative = start_a;
+        state.price_b_cumulative = start_b;
+        state.slots.push_back((100, start_a, start_b));
+        state.count = 1;
+        set_oracle_state(&env, &state);
+
+        // Advance 100 ledgers with ratio_a = 200 / 100 = 2 (delta = 200, wraps past i128::MAX)
+        // and ratio_b = 100 / 200 = 0.
+        env.ledger().with_mut(|l| l.sequence_number = 200);
+        update_cumulative_prices(&env, 100, 200, 100);
+
+        let wrapped = get_oracle_state(&env);
+        assert!(
+            wrapped.price_a_cumulative < 0,
+            "accumulator must wrap past i128::MAX into negative range"
+        );
+        // Naive non-wrapping subtraction across the boundary produces a negative value.
+        assert!(wrapped.price_a_cumulative.checked_sub(start_a).is_none());
+
+        // consult_twap uses wrapping_sub and recovers the exact average (2, 0).
+        let avg = consult_twap(&env, 100).expect("wrap-spanning consult must succeed");
+        assert_eq!(avg, (2, 0));
+    });
+}
+
+#[test]
+fn consult_twap_interpolating_across_i128_wrap() {
+    use crate::storage::{get_oracle_state, set_oracle_state};
+
+    let (env, contract_id) = setup_env();
+
+    env.as_contract(&contract_id, || {
+        env.ledger().with_mut(|l| l.sequence_number = 100);
+        let mut state = get_oracle_state(&env);
+        let start_a = i128::MAX - 40;
+        state.price_a_cumulative = start_a;
+        state.price_b_cumulative = 0;
+        state.slots.push_back((100, start_a, 0));
+        state.count = 1;
+        set_oracle_state(&env, &state);
+
+        // Advance 100 ledgers with ratio_a = 2 -> delta = 200, wrapping past i128::MAX.
+        env.ledger().with_mut(|l| l.sequence_number = 200);
+        update_cumulative_prices(&env, 100, 200, 100);
+
+        // Consult a 50-ledger window [150, 200]: start_a must interpolate across the wrap.
+        let avg = consult_twap(&env, 50).expect("interpolated wrap-spanning consult must succeed");
+        assert_eq!(avg, (2, 0));
+    });
+}
