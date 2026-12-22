@@ -11,7 +11,6 @@ use coralswap_shared::{
 pub struct FactoryStorage {
     pub signers: Vec<Address>,
     pub pair_wasm_hash: BytesN<32>,
-    pub concentrated_pair_wasm_hash: BytesN<32>,
     pub lp_token_wasm_hash: BytesN<32>,
     pub pair_count: u32,
     pub protocol_version: u32,
@@ -45,6 +44,9 @@ pub enum DataKey {
     Proposal(u32),
     /// Monotonic proposal counter; the next ID to assign equals the current value.
     ProposalCount,
+    PendingWasmHashes,
+    CurrentPairImplementationVersion,
+    PairImplementationVersion(Address),
 }
 
 pub fn is_pair_frozen(env: &Env, pair: &Address) -> bool {
@@ -88,6 +90,44 @@ pub fn set_total_pairs(env: &Env, count: u32) {
 pub struct PendingUpgrade {
     pub new_wasm_hash: BytesN<32>,
     pub proposed_at_ledger: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct PendingWasmHashes {
+    pub old_pair_hash: BytesN<32>,
+    pub old_lp_hash: BytesN<32>,
+    pub new_pair_hash: BytesN<32>,
+    pub new_lp_hash: BytesN<32>,
+    pub proposed_at_ledger: u32,
+}
+
+pub fn get_pending_wasm_hashes(env: &Env) -> Option<PendingWasmHashes> {
+    env.storage().instance().get(&DataKey::PendingWasmHashes)
+}
+
+pub fn set_pending_wasm_hashes(env: &Env, proposal: &PendingWasmHashes) {
+    env.storage().instance().set(&DataKey::PendingWasmHashes, proposal);
+}
+
+pub fn remove_pending_wasm_hashes(env: &Env) {
+    env.storage().instance().remove(&DataKey::PendingWasmHashes);
+}
+
+pub fn get_current_pair_implementation_version(env: &Env) -> u32 {
+    env.storage().instance().get(&DataKey::CurrentPairImplementationVersion).unwrap_or(1)
+}
+
+pub fn set_current_pair_implementation_version(env: &Env, version: u32) {
+    env.storage().instance().set(&DataKey::CurrentPairImplementationVersion, &version);
+}
+
+pub fn get_pair_implementation_version(env: &Env, pair: &Address) -> Option<u32> {
+    env.storage().instance().get(&DataKey::PairImplementationVersion(pair.clone()))
+}
+
+pub fn set_pair_implementation_version(env: &Env, pair: &Address, version: u32) {
+    env.storage().instance().set(&DataKey::PairImplementationVersion(pair.clone()), &version);
 }
 
 pub fn get_pending_upgrade(env: &Env) -> Option<PendingUpgrade> {

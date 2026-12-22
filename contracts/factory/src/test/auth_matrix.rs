@@ -15,6 +15,8 @@
 //! | `set_pair_stale_threshold`  | `(setter, pair, threshold)`                                   | the `fee_to_setter` |
 //! | `freeze_pair`              | `(signers, pair)`                                             | the `fee_to_setter` alone, or the signer quorum |
 //! | `unfreeze_pair`            | `(signers, pair)`                                             | the signer quorum only |
+//! | `propose_wasm_hashes`      | `(signers, pair_hash, lp_hash)`                              | the signer quorum |
+//! | `cancel_wasm_hashes`       | `(signers)`                                                   | the signer quorum |
 //! | `deposit_protocol_fee`     | `(pair, token, amount)`                                       | the `pair`          |
 //!
 //! Each setter entry point takes the claimed setter as an explicit argument and
@@ -37,6 +39,7 @@ struct Ctx {
     env: Env,
     factory: FactoryClient<'static>,
     factory_id: Address,
+    registered_signers: Vec<Address>,
     setter: Address,
     stranger: Address,
     /// A stand-in for a deployed pair. `set_pair_fee` and
@@ -65,7 +68,7 @@ impl Ctx {
         let factory = FactoryClient::new(&env, &factory_id);
         factory.initialize(&signers, &empty_wasm, &empty_wasm, &empty_wasm, &setter);
 
-        Self { env, factory, factory_id, setter, stranger, pair, token, recipient }
+        Self { env, factory, factory_id, registered_signers: signers, setter, stranger, pair, token, recipient }
     }
 
     /// Sets `fee_to` through a scoped authorization, so fee-dependent entry
@@ -322,6 +325,12 @@ fn every_gated_entry_point_fails_with_no_authorization_at_all() {
     assert!(c.factory.try_set_pair_lp_token_paused(&c.setter, &c.pair, &true).is_err());
     assert!(c.factory.try_set_pair_stale_threshold(&c.setter, &c.pair, &500u32).is_err());
     assert!(c.factory.try_set_fee_to_setter(&c.setter, &c.stranger).is_err());
+    let wasm_hash = BytesN::from_array(&c.env, &[7u8; 32]);
+    assert!(c
+        .factory
+        .try_propose_wasm_hashes(&c.registered_signers, &wasm_hash, &wasm_hash)
+        .is_err());
+    assert!(c.factory.try_cancel_wasm_hashes(&c.registered_signers).is_err());
     assert!(c.factory.try_deposit_protocol_fee(&c.pair, &c.token, &1_000i128).is_err());
 
     assert_eq!(c.factory.fee_to(), Some(c.recipient));

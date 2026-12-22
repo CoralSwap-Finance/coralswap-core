@@ -214,23 +214,66 @@ This is equivalent to removing the old field and adding a new one — the same r
 
 ## Upgrading Pair and LP Token Contracts
 
-The Factory's upgrade mechanism only covers the **Factory contract itself**. Pair and LP Token contracts are deployed from WASM hashes stored in the Factory.
+The Factory's `propose_wasm_hashes(signers, pair_hash, lp_hash)` entry point rotates the
+WASM used by future pairs and LP tokens without upgrading Factory code. The same strict
+majority and 72-hour timelock as Factory upgrades apply; anyone can execute after the
+delay, while cancellation requires the multisig quorum.
 
-To deploy new versions of Pair or LP Token contracts:
+### Patch procedure
 
-1. Install the new WASM on-chain and record the hash.
-2. Update the stored `pair_wasm_hash` or `lp_token_wasm_hash` in the Factory (this requires a Factory code change to expose a setter, or a Factory upgrade that updates these values).
-3. **Existing pairs are not affected** — they continue running the WASM they were deployed with.
-4. Only **newly created pairs** will use the updated WASM hash.
+1. Patch, test, and review both contracts as applicable. Build the production WASM and
+   install each new WASM on-chain with `stellar contract install`; record and independently
+   verify both hashes.
+2. Pause pair creation while coordinating a critical incident, then submit the proposal:
 
-> Upgrading existing Pair contracts individually would require each Pair to have its own upgrade mechanism, which is not implemented in V1. Plan for this if per-pair upgrades are needed.
+   ```bash
+   stellar contract invoke --id $FACTORY_ID --source signer1 --network mainnet -- \
+     propose_wasm_hashes \
+     --signers '["<SIGNER_1>", "<SIGNER_2>"]' \
+     --pair_hash $NEW_PAIR_HASH \
+     --lp_hash $NEW_LP_HASH
+   ```
+
+   Use the current hash for the contract that is not being patched.
+3. Verify the `wasm_hashes_proposed` event contains both old and new pair/LP hashes.
+   Wait the full 51,840-ledger delay. During the delay, quorum signers can call
+   `cancel_wasm_hashes` if the patch is unsafe or no longer needed; this emits
+   `wasm_hashes_cancelled` with the same old/new hash payload.
+4. After the delay, call `execute_wasm_hashes`. Verify the
+   `wasm_hashes_executed` event and `get_pair_wasm_hash` /
+   `get_lp_token_wasm_hash` views before reopening pair creation.
+5. Create and exercise a test pool with the new implementation before unpausing.
+   `pair_implementation_version(pair)` reports the factory-side implementation
+   generation assigned at creation. Its generation increments after each successful
+   hash rotation; previously created pairs keep their original generation and code.
+6. Unpause only after the new pool and patched LP token have been verified.
+
+### Existing pairs and LP tokens: liquidity migration
+
+Existing pairs and their LP tokens are **not upgraded in place**. V1 does not provide
+an upgrade entry point on either contract, and this policy deliberately avoids adding
+a privileged code-replacement path to user-held pools. The factory version view makes
+old and new pools distinguishable, but does not change the behavior or balances of an
+old pool.
+
+For a bug affecting existing pools, pause new pair creation and affected pair operations
+as appropriate, publish the affected pair list and migration instructions, and have
+liquidity providers withdraw through the existing pair before depositing into a newly
+created, patched pool. If a vulnerable path makes normal withdrawal unsafe, keep the
+affected pool frozen and coordinate a separately audited recovery/migration procedure;
+do not represent hash rotation as a repair for already deployed contracts.
+
+The unused concentrated-pair WASM hash has been removed from factory storage and views.
+The legacy `initialize` argument remains accepted for client compatibility and is ignored;
+the Factory does not currently deploy concentrated pairs.
 
 ## Emergency Procedures
 
 If a critical vulnerability is discovered in a deployed contract:
 
 1. **Pause the protocol** immediately using `Factory::pause()` with multisig authorization.
-2. **Propose the fix** via `propose_upgrade()` with the patched WASM hash.
+2. **Propose the fix** via `propose_wasm_hashes()` with the patched pair and/or LP-token
+   WASM hashes. Use `propose_upgrade()` only when the Factory code itself must change.
 3. The 72-hour timelock still applies — there is no emergency bypass. This is a deliberate security trade-off that prevents malicious instant upgrades at the cost of slower emergency response.
 4. If the vulnerability allows fund extraction, communicate with users to withdraw liquidity while the protocol is paused.
 5. Execute the upgrade after the timelock expires, then unpause.

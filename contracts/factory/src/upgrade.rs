@@ -4,14 +4,16 @@ use soroban_sdk::{BytesN, Env};
 
 /// 72 hours expressed in ledgers, assuming a ~5-second ledger close time.
 /// 72 * 3600 / 5 = 51_840 ledgers.
-const UPGRADE_DELAY_LEDGERS: u32 = 51_840;
+pub const UPGRADE_DELAY_LEDGERS: u32 = 51_840;
 
 /// Proposes a WASM upgrade. Stores the hash and the current ledger sequence.
 /// Rejects if a proposal is already pending.
 ///
 /// Must be called after `verify_multisig()` has been satisfied by the caller.
 pub fn propose_upgrade(env: &Env, new_wasm_hash: BytesN<32>) -> Result<(), FactoryError> {
-    if storage::get_pending_upgrade(env).is_some() {
+    if storage::get_pending_upgrade(env).is_some()
+        || storage::get_pending_wasm_hashes(env).is_some()
+    {
         return Err(FactoryError::UpgradeAlreadyPending);
     }
 

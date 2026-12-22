@@ -9,6 +9,7 @@ mod governance;
 mod proposal;
 mod storage;
 mod upgrade;
+mod wasm_hashes;
 
 #[cfg(test)]
 mod test;
@@ -42,6 +43,7 @@ pub trait PairInterface {
     fn set_lp_token_paused(env: Env, paused: bool);
     fn set_stale_threshold(env: Env, new_threshold: u32);
     fn is_lp_token_paused(env: Env) -> bool;
+    fn version(env: Env) -> u32;
     /// Pair-side half of the factory freeze relay. Only the pair's own factory
     /// may call it (`pair.factory.require_auth()` inside the pair).
     fn set_frozen(env: Env, frozen: bool) -> Result<(), FactoryError>;
@@ -79,7 +81,7 @@ impl Factory {
         env: Env,
         signers: Vec<Address>,
         pair_wasm_hash: BytesN<32>,
-        concentrated_pair_wasm_hash: BytesN<32>,
+        _concentrated_pair_wasm_hash: BytesN<32>,
         lp_token_wasm_hash: BytesN<32>,
         fee_to_setter: Address,
     ) -> Result<(), FactoryError> {
@@ -101,7 +103,6 @@ impl Factory {
         let factory_storage = FactoryStorage {
             signers,
             pair_wasm_hash,
-            concentrated_pair_wasm_hash,
             lp_token_wasm_hash,
             pair_count: 0,
             protocol_version: coralswap_shared::PROTOCOL_VERSION,
@@ -192,6 +193,11 @@ impl Factory {
         storage::set_pair(&env, token_1.clone(), token_0.clone(), pair_address.clone());
         storage::set_is_pair(&env, &pair_address, true);
         storage::set_is_lp_token(&env, &lp_token_address, true);
+        storage::set_pair_implementation_version(
+            &env,
+            &pair_address,
+            storage::get_current_pair_implementation_version(&env),
+        );
 
         let pair_index = factory_storage.pair_count;
         factory_storage.pair_count += 1;
@@ -799,18 +805,20 @@ impl Factory {
             .ok_or(FactoryError::NotInitialized)
     }
 
-    /// Returns the WASM hash new concentrated-pair contracts are deployed from.
-    pub fn get_concentrated_pair_wasm_hash(env: Env) -> Result<BytesN<32>, FactoryError> {
-        storage::get_factory_storage(&env)
-            .map(|s| s.concentrated_pair_wasm_hash)
-            .ok_or(FactoryError::NotInitialized)
-    }
-
     /// Returns the WASM hash new LP token contracts are deployed from.
     pub fn get_lp_token_wasm_hash(env: Env) -> Result<BytesN<32>, FactoryError> {
         storage::get_factory_storage(&env)
             .map(|s| s.lp_token_wasm_hash)
             .ok_or(FactoryError::NotInitialized)
+    }
+
+    /// Returns the implementation version used when this pair was created.
+    /// Existing pairs created before version tracking are reported as version 1.
+    pub fn pair_implementation_version(env: Env, pair: Address) -> Option<u32> {
+        if !storage::is_pair(&env, &pair) {
+            return None;
+        }
+        Some(storage::get_pair_implementation_version(&env, &pair).unwrap_or(1))
     }
 
     pub fn is_paused(env: Env) -> bool {
@@ -844,6 +852,38 @@ impl Factory {
             storage::get_factory_storage(&env).ok_or(FactoryError::NotInitialized)?;
         governance::verify_multisig(&env, &factory_storage.signers, &signers)?;
         upgrade::cancel_upgrade(&env)?;
+        storage::extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    /// Proposes new pair and LP-token WASM hashes under the factory timelock.
+    pub fn propose_wasm_hashes(
+        env: Env,
+        signers: Vec<Address>,
+        pair_hash: BytesN<32>,
+        lp_hash: BytesN<32>,
+    ) -> Result<(), FactoryError> {
+        let factory_storage =
+            storage::get_factory_storage(&env).ok_or(FactoryError::NotInitialized)?;
+        governance::verify_multisig(&env, &factory_storage.signers, &signers)?;
+        wasm_hashes::propose(&env, pair_hash, lp_hash)?;
+        storage::extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    /// Applies proposed pair and LP-token WASM hashes after the 72-hour delay.
+    pub fn execute_wasm_hashes(env: Env) -> Result<(), FactoryError> {
+        wasm_hashes::execute(&env)?;
+        storage::extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    /// Cancels pending pair and LP-token WASM hashes using the factory quorum.
+    pub fn cancel_wasm_hashes(env: Env, signers: Vec<Address>) -> Result<(), FactoryError> {
+        let factory_storage =
+            storage::get_factory_storage(&env).ok_or(FactoryError::NotInitialized)?;
+        governance::verify_multisig(&env, &factory_storage.signers, &signers)?;
+        wasm_hashes::cancel(&env)?;
         storage::extend_instance_ttl(&env);
         Ok(())
     }

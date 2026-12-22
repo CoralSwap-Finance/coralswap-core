@@ -7,7 +7,7 @@ use soroban_sdk::Env;
 mod factory_tests {
     use super::*;
     use crate::errors::FactoryError;
-    use crate::{Factory, FactoryClient, PairClient};
+    use crate::{Factory, FactoryClient, LpTokenClient, PairClient};
     use coralswap_shared::auth_args;
     use coralswap_shared::test_support as auth;
     use soroban_sdk::{
@@ -28,6 +28,22 @@ mod factory_tests {
             out.push_back((factory.clone(), topics, data));
         }
         assert_eq!(env.events().all(), out);
+    }
+
+    fn assert_last_event(
+        env: &Env,
+        factory: &Address,
+        event_name: &str,
+        expected_data: Val,
+    ) {
+        let all_events = env.events().all();
+        let (contract, topics, data) = all_events.get(all_events.len() - 1).unwrap();
+        assert_eq!(contract, *factory);
+        assert_eq!(
+            topics,
+            Vec::from_array(env, [soroban_sdk::Symbol::new(env, event_name).into_val(env)])
+        );
+        assert_eq!(data, expected_data);
     }
 
     fn load_wasm(file_name: &str) -> std::vec::Vec<u8> {
@@ -299,6 +315,113 @@ mod factory_tests {
         let signers = Vec::from_array(&env, [Address::generate(&env), Address::generate(&env)]);
         let result = client.try_cancel_upgrade(&signers);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_wasm_hash_rotation_quorum_timelock_events_versions_and_deployment() {
+        let (env, client, token_a, token_b, factory, _, signers) = setup_env();
+        let old_pair = client.create_pair(&token_a, &token_b);
+        assert_eq!(client.pair_implementation_version(&old_pair), Some(1));
+
+        let old_pair_hash = client.get_pair_wasm_hash();
+        let old_lp_hash = client.get_lp_token_wasm_hash();
+
+        let mut new_pair_wasm = load_wasm("coralswap_pair.wasm");
+        new_pair_wasm.extend_from_slice(&[0, 4, 1, b'p', b'v', b'2']);
+        let new_pair_hash =
+            env.deployer().upload_contract_wasm(Bytes::from_slice(&env, &new_pair_wasm));
+
+        let mut new_lp_wasm = load_wasm("coralswap_lp_token.wasm");
+        new_lp_wasm.extend_from_slice(&[0, 4, 1, b'l', b'v', b'2']);
+        let new_lp_hash =
+            env.deployer().upload_contract_wasm(Bytes::from_slice(&env, &new_lp_wasm));
+        assert_ne!(old_pair_hash, new_pair_hash);
+        assert_ne!(old_lp_hash, new_lp_hash);
+
+        let quorum = Vec::from_array(&env, [signers.get(0).unwrap(), signers.get(1).unwrap()]);
+        let below_quorum = Vec::from_array(&env, [signers.get(0).unwrap()]);
+        assert!(client
+            .try_propose_wasm_hashes(&below_quorum, &new_pair_hash, &new_lp_hash)
+            .is_err());
+        assert!(client.try_execute_wasm_hashes().is_err());
+        assert_eq!(client.get_pair_wasm_hash(), old_pair_hash);
+        assert_eq!(client.get_lp_token_wasm_hash(), old_lp_hash);
+
+        client.propose_wasm_hashes(&quorum, &new_pair_hash, &new_lp_hash);
+        assert!(client.try_cancel_wasm_hashes(&below_quorum).is_err());
+        assert_last_event(
+            &env,
+            &factory,
+            "wasm_hashes_proposed",
+            (
+                old_pair_hash.clone(),
+                old_lp_hash.clone(),
+                new_pair_hash.clone(),
+                new_lp_hash.clone(),
+            )
+                .into_val(&env),
+        );
+        assert!(client.try_execute_wasm_hashes().is_err());
+
+        client.cancel_wasm_hashes(&quorum);
+        assert_last_event(
+            &env,
+            &factory,
+            "wasm_hashes_cancelled",
+            (
+                old_pair_hash.clone(),
+                old_lp_hash.clone(),
+                new_pair_hash.clone(),
+                new_lp_hash.clone(),
+            )
+                .into_val(&env),
+        );
+        assert_eq!(client.get_pair_wasm_hash(), old_pair_hash);
+        assert_eq!(client.get_lp_token_wasm_hash(), old_lp_hash);
+
+        client.propose_wasm_hashes(&quorum, &new_pair_hash, &new_lp_hash);
+        let proposed_at = env.ledger().sequence();
+        env.ledger()
+            .set_sequence_number(proposed_at + crate::upgrade::UPGRADE_DELAY_LEDGERS - 1);
+        assert!(client.try_execute_wasm_hashes().is_err());
+        assert_eq!(client.get_pair_wasm_hash(), old_pair_hash);
+        env.ledger().set_sequence_number(proposed_at + crate::upgrade::UPGRADE_DELAY_LEDGERS);
+
+        client.execute_wasm_hashes();
+        assert_last_event(
+            &env,
+            &factory,
+            "wasm_hashes_executed",
+            (
+                old_pair_hash,
+                old_lp_hash,
+                new_pair_hash.clone(),
+                new_lp_hash.clone(),
+            )
+                .into_val(&env),
+        );
+        assert_eq!(client.get_pair_wasm_hash(), new_pair_hash);
+        assert_eq!(client.get_lp_token_wasm_hash(), new_lp_hash);
+        assert_eq!(client.pair_implementation_version(&old_pair), Some(1));
+        let old_pair_client = PairClient::new(&env, &old_pair);
+        assert_eq!(old_pair_client.version(), coralswap_shared::PROTOCOL_VERSION);
+        let old_lp = old_pair_client.lp_token();
+        assert_eq!(
+            LpTokenClient::new(&env, &old_lp).decimals(),
+            coralswap_shared::LP_DECIMALS
+        );
+
+        let token_c = Address::generate(&env);
+        let token_d = Address::generate(&env);
+        let new_pair = client.create_pair(&token_c, &token_d);
+        assert_eq!(client.pair_implementation_version(&new_pair), Some(2));
+        let new_pair_client = PairClient::new(&env, &new_pair);
+        assert_eq!(new_pair_client.version(), coralswap_shared::PROTOCOL_VERSION);
+        let new_lp = new_pair_client.lp_token();
+        assert_eq!(
+            LpTokenClient::new(&env, &new_lp).decimals(),
+            coralswap_shared::LP_DECIMALS
+        );
     }
 
     #[test]
@@ -1257,28 +1380,27 @@ mod factory_tests {
 
     // ── Wasm hash views ──────────────────────────────────────────────────────
 
-    /// The wasm hash views must return exactly the hashes passed to `initialize`.
+    /// The pair and LP-token hash views return the hashes passed to `initialize`.
     #[test]
-    fn test_wasm_hash_views_match_initialized_values() {
+    fn test_pair_and_lp_wasm_hash_views_match_initialized_values() {
         let env = Env::default();
         let factory_address = env.register(Factory, ());
         let client = FactoryClient::new(&env, &factory_address);
 
         let pair_wasm_hash = BytesN::from_array(&env, &[1u8; 32]);
-        let concentrated_pair_wasm_hash = BytesN::from_array(&env, &[3u8; 32]);
+        let legacy_concentrated_pair_wasm_hash = BytesN::from_array(&env, &[3u8; 32]);
         let lp_token_wasm_hash = BytesN::from_array(&env, &[2u8; 32]);
         let signers = Vec::from_array(&env, [Address::generate(&env)]);
 
         client.initialize(
             &signers,
             &pair_wasm_hash,
-            &concentrated_pair_wasm_hash,
+            &legacy_concentrated_pair_wasm_hash,
             &lp_token_wasm_hash,
             &Address::generate(&env),
         );
 
         assert_eq!(client.get_pair_wasm_hash(), pair_wasm_hash);
-        assert_eq!(client.get_concentrated_pair_wasm_hash(), concentrated_pair_wasm_hash);
         assert_eq!(client.get_lp_token_wasm_hash(), lp_token_wasm_hash);
     }
 
