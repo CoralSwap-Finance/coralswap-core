@@ -112,6 +112,14 @@ impl Factory {
         };
 
         storage::set_factory_storage(&env, &factory_storage);
+        events::FactoryEvents::initialized(
+            &env,
+            &factory_storage.signers,
+            &factory_storage.pair_wasm_hash,
+            &factory_storage.concentrated_pair_wasm_hash,
+            &factory_storage.lp_token_wasm_hash,
+            &factory_storage.fee_to_setter,
+        );
 
         // Extend instance TTL to keep contract alive
         storage::extend_instance_ttl(&env);
@@ -335,7 +343,7 @@ impl Factory {
         storage.paused = true;
         storage::set_factory_storage(&env, &storage);
         storage::extend_instance_ttl(&env);
-        events::FactoryEvents::paused(&env);
+        events::FactoryEvents::paused(&env, &signers);
         Ok(())
     }
 
@@ -347,8 +355,7 @@ impl Factory {
         storage.paused = false;
         storage::set_factory_storage(&env, &storage);
         storage::extend_instance_ttl(&env);
-        events::FactoryEvents::unpaused(&env);
-        events::FactoryEvents::resumed(&env);
+        events::FactoryEvents::unpaused(&env, &signers);
         Ok(())
     }
 
@@ -383,7 +390,7 @@ impl Factory {
     /// # Effect
     /// The pair's own flag is set through `Pair::set_frozen` (the pair only
     /// accepts its factory as caller), the factory registry flag is written,
-    /// and `PairFrozenEvent { pair, by, ledger }` is emitted, all in one
+    /// and `PairFrozenEvent { pair, authority_kind, signers, ledger }` is emitted, all in one
     /// transaction: a pair that cannot be frozen reverts the whole call with
     /// [`FactoryError::PairFreezeFailed`], leaving no half-frozen state.
     ///
@@ -398,15 +405,23 @@ impl Factory {
         let storage = storage::get_factory_storage(&env).ok_or(FactoryError::NotInitialized)?;
         ensure_fee_to_setter_is_registered(&storage)?;
 
-        let by = if signers.len() == 1 && signers.get(0) == Some(storage.fee_to_setter.clone()) {
+        let authority_kind = if signers.len() == 1
+            && signers.get(0) == Some(storage.fee_to_setter.clone())
+        {
             storage.fee_to_setter.require_auth();
-            storage.fee_to_setter.clone()
+            events::AuthorityKind::Setter
         } else {
             governance::verify_multisig(&env, &storage.signers, &signers)?;
-            signers.get(0).ok_or(FactoryError::Unauthorized)?
+            events::AuthorityKind::Multisig
         };
         Self::set_pair_frozen_state(&env, &pair, true)?;
-        events::FactoryEvents::pair_frozen(&env, &pair, &by, env.ledger().sequence());
+        events::FactoryEvents::pair_frozen(
+            &env,
+            &pair,
+            authority_kind,
+            &signers,
+            env.ledger().sequence(),
+        );
         Ok(())
     }
 
@@ -430,9 +445,13 @@ impl Factory {
     ) -> Result<(), FactoryError> {
         let storage = storage::get_factory_storage(&env).ok_or(FactoryError::NotInitialized)?;
         governance::verify_multisig(&env, &storage.signers, &signers)?;
-        let by = signers.get(0).ok_or(FactoryError::Unauthorized)?;
         Self::set_pair_frozen_state(&env, &pair, false)?;
-        events::FactoryEvents::pair_unfrozen(&env, &pair, &by, env.ledger().sequence());
+        events::FactoryEvents::pair_unfrozen(
+            &env,
+            &pair,
+            &signers,
+            env.ledger().sequence(),
+        );
         Ok(())
     }
 
@@ -539,6 +558,7 @@ impl Factory {
             _ => {}
         }
 
+        let old_fee_to = storage.fee_to.clone();
         let old_fee_bps = storage.fee_bps;
         storage.fee_to = fee_to.clone();
         storage.fee_bps = fee_bps;
@@ -546,7 +566,13 @@ impl Factory {
         storage::extend_instance_ttl(&env);
 
         events::FactoryEvents::fee_to_set(&env, &fee_to);
-        events::FactoryEvents::protocol_fee_updated(&env, old_fee_bps, fee_bps, &fee_to);
+        events::FactoryEvents::protocol_fee_updated(
+            &env,
+            &old_fee_to,
+            &fee_to,
+            old_fee_bps,
+            fee_bps,
+        );
 
         Ok(())
     }
@@ -569,11 +595,12 @@ impl Factory {
             return Err(FactoryError::Unauthorized);
         }
 
+        let old_setter = storage.fee_to_setter.clone();
         storage.fee_to_setter = new_setter.clone();
         storage::set_factory_storage(&env, &storage);
         storage::extend_instance_ttl(&env);
 
-        events::FactoryEvents::fee_to_setter_set(&env, &new_setter);
+        events::FactoryEvents::fee_to_setter_changed(&env, &old_setter, &new_setter);
 
         Ok(())
     }
@@ -683,6 +710,7 @@ impl Factory {
 
         PairClient::new(&env, &pair).set_lp_token_paused(&paused);
         storage::extend_instance_ttl(&env);
+        events::FactoryEvents::pair_lp_token_pause_changed(&env, &pair, &setter, paused);
 
         Ok(())
     }
@@ -718,6 +746,7 @@ impl Factory {
 
         PairClient::new(&env, &pair).set_stale_threshold(&threshold);
         storage::extend_instance_ttl(&env);
+        events::FactoryEvents::pair_stale_threshold_changed(&env, &pair, &setter, threshold);
 
         Ok(())
     }
@@ -756,8 +785,7 @@ impl Factory {
         let balance: i128 = env.storage().instance().get(&key).unwrap_or(0);
         env.storage().instance().set(&key, &(balance + amount));
 
-        #[allow(deprecated)]
-        env.events().publish((Symbol::new(&env, "protocol_fee_collected"), token), (amount,));
+        events::FactoryEvents::protocol_fee_collected(&env, &token, amount);
 
         storage::extend_instance_ttl(&env);
         Ok(())

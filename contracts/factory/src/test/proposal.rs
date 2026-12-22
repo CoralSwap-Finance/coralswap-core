@@ -11,8 +11,8 @@
 
 use soroban_sdk::{
     contract, contractimpl, symbol_short,
-    testutils::{Address as _, Ledger as _},
-    Address, Bytes, Env, Val, Vec,
+    testutils::{Address as _, Events, Ledger as _},
+    Address, Bytes, Env, IntoVal, Map, Symbol, Val, Vec,
 };
 
 use crate::{errors::FactoryError, proposal::PROPOSAL_DELAY_LEDGERS, Factory, FactoryClient};
@@ -51,7 +51,7 @@ fn setup() -> (Env, FactoryClient<'static>, Vec<Address>) {
 
     let pair_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
     let lp_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
-    let fee_setter = Address::generate(&env);
+    let fee_setter = signers.get(0).unwrap();
 
     client.initialize(&signers, &pair_wasm, &pair_wasm, &lp_wasm, &fee_setter);
     (env, client, signers)
@@ -76,6 +76,20 @@ fn first(v: &Vec<Address>, k: u32) -> Vec<Address> {
 /// Builds an empty `Vec<Val>` for proposals that take no arguments.
 fn no_args(env: &Env) -> Vec<Val> {
     Vec::new(env)
+}
+
+fn event_data(env: &Env, fields: &[(&str, Val)]) -> Val {
+    let mut data = Map::<Symbol, Val>::new(env);
+    for (name, value) in fields {
+        data.set(Symbol::new(env, name), value.clone());
+    }
+    data.into_val(env)
+}
+
+fn assert_single_factory_event(env: &Env, factory: &Address, name: &str, data: Val) {
+    let topics = Vec::from_array(env, [Symbol::new(env, name).into_val(env)]);
+    let expected = Vec::from_array(env, [(factory.clone(), topics, data)]);
+    assert_eq!(env.events().all().events(), expected);
 }
 
 /// Advance the ledger sequence by `delta` ledgers.
@@ -323,22 +337,27 @@ fn test_execute_well_after_delay_still_succeeds() {
 
 #[test]
 fn test_queue_proposal_emits_event() {
-    use soroban_sdk::testutils::Events;
-
     let (env, client, signers, target) = setup_with_target();
     let quorum = first(&signers, 2);
     let id = client.create_proposal(&quorum, &target, &symbol_short!("ping"), &no_args(&env));
     client.queue_proposal(&id);
-
-    // At least the prop_qued event must have been emitted.
-    let all_events = env.events().all();
-    assert!(!all_events.events().is_empty(), "at least one event must have been emitted");
+    assert_single_factory_event(
+        &env,
+        &client.address,
+        "proposal_queued",
+        event_data(
+            &env,
+            &[
+                ("id", id.into_val(&env)),
+                ("target", target.into_val(&env)),
+                ("queued_at_ledger", env.ledger().sequence().into_val(&env)),
+            ],
+        ),
+    );
 }
 
 #[test]
 fn test_execute_proposal_emits_event() {
-    use soroban_sdk::testutils::Events;
-
     let (env, client, signers, target) = setup_with_target();
     let quorum = first(&signers, 2);
     let id = client.create_proposal(&quorum, &target, &symbol_short!("ping"), &no_args(&env));
@@ -346,7 +365,42 @@ fn test_execute_proposal_emits_event() {
     advance_ledger(&env, PROPOSAL_DELAY_LEDGERS);
     client.execute_proposal(&id);
 
-    // The prop_exec event must have been emitted during execute_proposal.
-    let all_events = env.events().all();
-    assert!(!all_events.events().is_empty(), "execution must have emitted an event");
+    assert_single_factory_event(
+        &env,
+        &client.address,
+        "proposal_executed",
+        event_data(
+            &env,
+            &[
+                ("id", id.into_val(&env)),
+                ("target", target.into_val(&env)),
+                ("ledger", env.ledger().sequence().into_val(&env)),
+            ],
+        ),
+    );
+}
+
+#[test]
+fn test_create_proposal_emits_exact_payload() {
+    let (env, client, signers, target) = setup_with_target();
+    let quorum = first(&signers, 2);
+    let function = symbol_short!("ping");
+    let args = no_args(&env);
+    let id = client.create_proposal(&quorum, &target, &function, &args);
+
+    assert_single_factory_event(
+        &env,
+        &client.address,
+        "proposal_created",
+        event_data(
+            &env,
+            &[
+                ("id", id.into_val(&env)),
+                ("target", target.into_val(&env)),
+                ("function", function.into_val(&env)),
+                ("args", args.into_val(&env)),
+                ("proposed_at_ledger", env.ledger().sequence().into_val(&env)),
+            ],
+        ),
+    );
 }

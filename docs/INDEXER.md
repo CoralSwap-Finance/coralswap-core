@@ -14,61 +14,54 @@ CoralSwap contracts emit structured events on the Stellar Soroban network using 
 
 ## 2. Factory Events
 
-### 2.1 Protocol Pause & Resume
+Every Factory event below is a Soroban `#[contractevent]`. Topic 0 is the event
+symbol; subsequent topics are listed in order. All non-topic fields are
+serialized as a named data map (not a tuple). Unless noted, events are emitted
+by the Factory contract.
 
-When the multisig admin pauses or resumes protocol trading, events are emitted to inform indexers:
+| Event | Additional topics | Data map fields |
+|---|---|---|
+| `initialized` | — | `signers: Vec<Address>`, `pair_wasm_hash: BytesN<32>`, `concentrated_pair_wasm_hash: BytesN<32>`, `lp_token_wasm_hash: BytesN<32>`, `fee_to_setter: Address` |
+| `pair_created` | `token_a: Address`, `token_b: Address` | `pair: Address`, `pair_index: u32` |
+| `paused` | — | `authority_kind: AuthorityKind`, `signers: Vec<Address>` |
+| `unpaused` | — | `authority_kind: AuthorityKind`, `signers: Vec<Address>` |
+| `sync` | — | `paused: bool`, `pair_count: u32` |
+| `pair_frozen_event` | `pair: Address` | `authority_kind: AuthorityKind`, `signers: Vec<Address>`, `ledger: u32` |
+| `pair_unfrozen_event` | `pair: Address` | `authority_kind: AuthorityKind`, `signers: Vec<Address>`, `ledger: u32` |
+| `fee_to_set` | — | `fee_to: Option<Address>` |
+| `protocol_fee_updated` | — | `old_fee_to: Option<Address>`, `new_fee_to: Option<Address>`, `old_fee_bps: u32`, `new_fee_bps: u32` |
+| `fee_to_setter_changed` | — | `old_setter: Address`, `new_setter: Address` |
+| `pair_fee_override_set` | `pair: Address` | `old_fee_bps: u32`, `new_fee_bps: u32`, `ledger: u32` |
+| `pair_lp_token_pause_changed` | `pair: Address` | `setter: Address`, `paused: bool` |
+| `pair_stale_threshold_changed` | `pair: Address` | `setter: Address`, `threshold: u32` |
+| `protocol_fee_collected` | `token: Address` | `amount: i128` |
+| `upgrade_proposed` | `new_wasm_hash: BytesN<32>` | — |
+| `upgrade_executed` | — | `new_version: u32` |
+| `upgrade_cancelled` | `wasm_hash: BytesN<32>` | — |
+| `proposal_created` | — | `id: u32`, `target: Address`, `function: Symbol`, `args: Vec<Val>`, `proposed_at_ledger: u32` |
+| `proposal_queued` | — | `id: u32`, `target: Address`, `queued_at_ledger: u32` |
+| `proposal_executed` | — | `id: u32`, `target: Address`, `ledger: u32` |
 
-| Event | Topic 0 | Topic 1 | Data Tuple | Description |
-|---|---|---|---|---|
-| `paused` | `Symbol("paused")` | — | `()` | Factory trading and new pair creation paused. |
-| `unpaused` | `Symbol("unpaused")` | — | `()` | Factory unpaused via `unpause()`. |
-| `resumed` | `Symbol("resumed")` | — | `()` | Factory resumed via `resume()` or `unpause()`. |
+`AuthorityKind` is the contract enum with variants `Setter` and `Multisig`.
+Pause and unpause currently require the multisig and include the full submitted
+signer list. `freeze_pair` can use either the fee-to-setter fast path or a
+multisig quorum; its event identifies which authority acted and carries the
+signer list (the setter path contains the singleton setter). `unfreeze_pair`
+requires multisig. Freeze/unfreeze additionally include the ledger sequence.
 
-> **Indexer Note**: Pollers caching a `paused` status should subscribe to both `unpaused` and `resumed` topics to immediately clear paused views.
+`resume()` is an alias for `unpause()` and emits only `unpaused`. Indexers
+should consume `paused` and `unpaused`; there is no `resumed` event. `sync()`
+is a heartbeat carrying the current pause state and total pair count.
 
-### 2.2 Factory Sync (Heartbeat)
+For `pair_created`, `token_a` and `token_b` are the canonical sorted token
+addresses. `pair_index` is zero-based and identifies the new pair's position
+in the factory's creation sequence.
 
-To prevent indexers from holding stale views or polling individual storage keys during downtime or node restarts, the Factory exposes a public `sync()` entrypoint that emits a heartbeat event:
-
-| Event | Topic 0 | Topic 1 | Data Tuple | Description |
-|---|---|---|---|---|
-| `sync` | `Symbol("sync")` | — | `(paused: bool, pair_count: u32)` | Current factory pause state and total registered pairs. |
-
-- **`paused`** (`bool`): `true` if protocol operations are paused, `false` otherwise.
-- **`pair_count`** (`u32`): Total number of liquidity pairs instantiated by the factory.
-
-### 2.3 Per-Pair Freeze State
-
-The `fee_to_setter` address can freeze or unfreeze a single pair without pausing the entire protocol — the incident-response path for a compromised pool. `freeze_pair` requires the target to be a registered pair and authorizes with the invoking address alone (no multisig). While frozen, the pair rejects `swap`, `mint`, `mint_with_one_token`, `burn`, `burn_single_side`, and `flash_loan` with `PairError::ContractFrozen` (125); views and `sync()` stay open.
-
-| Event | Topic 0 | Topic 1 | Data Map | Description |
-|---|---|---|---|---|
-| `pair_frozen_event` | `Symbol("pair_frozen_event")` | `pair: Address` | `{ by: Address, ledger: u32 }` | Specific pair frozen; all value-moving paths refuse. |
-| `pair_unfrozen_event` | `Symbol("pair_unfrozen_event")` | `pair: Address` | `{ by: Address, ledger: u32 }` | Specific pair unfrozen; normal operations resumed. |
-
-- **`by`** (`Address`): the authorizing `fee_to_setter` that invoked `freeze_pair` / `unfreeze_pair`.
-- **`ledger`** (`u32`): the ledger sequence on which the event fired.
-
-> **Indexer Note**: `by` and `ledger` are a **map**, not a tuple — the `#[contractevent]` macro serializes all non-topic fields as a name-sorted `ScMap`. Subscribe to the full `pair_frozen_event` symbol (17 chars, so emitted via `Symbol::new`, not `symbol_short!`), keyed on topic 1 for per-pair status views.
-
-### 2.4 Pair Creation
-
-Emitted whenever a new liquidity pair is deployed:
-
-| Event | Topic 0 | Topic 1 | Topic 2 | Data Tuple |
-|---|---|---|---|---|
-| `created` | `Symbol("created")` | `token_a: Address` | `token_b: Address` | `(pair: Address, all_pairs_length: u32)` |
-
-- `token_a` and `token_b` are canonical sorted addresses (`token_a < token_b`).
-- `pair` is the deployed contract address of the new pair.
-- `all_pairs_length` is the total count of pairs including the newly deployed pair.
-
-### 2.5 Contract Upgrade
-
-| Event | Topic 0 | Topic 1 | Data Tuple | Description |
-|---|---|---|---|---|
-| `upgrade_proposed` | `Symbol("upgrade_proposed")` | `new_wasm_hash: BytesN<32>` | `()` | Upgrade proposed by multisig. |
-| `upgraded` | `Symbol("upgraded")` | — | `()` | Contract WASM updated. |
+The fee configuration entry points emit both `fee_to_set` and
+`protocol_fee_updated` on each successful change. `protocol_fee_collected` is
+the Factory's accounting notification after a registered pair records its
+transferred fee; it is separate from the Pair's `protocol_fee` distribution
+event.
 
 ---
 
@@ -105,7 +98,7 @@ The `swap` event carries four topics:
 ## 4. Indexer Integration Recommendations
 
 1. **Heartbeat & Resumption Detection**:
-   - Subscribe to Factory topics `Symbol("resumed")` and `Symbol("unpaused")`.
+   - Subscribe to Factory topics `Symbol("paused")` and `Symbol("unpaused")`.
    - Call `factory.sync()` periodically or on restart to refresh state cache without full contract introspection.
 2. **Deterministic LP Token Metadata**:
    - LP tokens generated by the Factory follow deterministic metadata: `name = CORAL-SWAP-LP-<HEX8>` and `symbol = CLP-<HEX8>` (derived from SHA-256 of canonical pair addresses).

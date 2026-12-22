@@ -21,7 +21,7 @@ pub fn propose_upgrade(env: &Env, new_wasm_hash: BytesN<32>) -> Result<(), Facto
     };
     storage::set_pending_upgrade(env, &proposal);
 
-    crate::events::FactoryEvents::upgrade_proposed(env, &new_wasm_hash.to_array());
+    crate::events::FactoryEvents::upgrade_proposed(env, &new_wasm_hash);
     Ok(())
 }
 
@@ -53,9 +53,8 @@ pub fn execute_upgrade(env: &Env) -> Result<(), FactoryError> {
 
 /// Cancels a pending upgrade proposal. Must be called after multisig check.
 pub fn cancel_upgrade(env: &Env) -> Result<(), FactoryError> {
-    if storage::get_pending_upgrade(env).is_none() {
-        return Err(FactoryError::NoPendingUpgrade);
-    }
+    let proposal = storage::get_pending_upgrade(env).ok_or(FactoryError::NoPendingUpgrade)?;
     storage::remove_pending_upgrade(env);
+    crate::events::FactoryEvents::upgrade_cancelled(env, &proposal.new_wasm_hash);
     Ok(())
 }

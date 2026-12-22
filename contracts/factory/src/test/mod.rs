@@ -11,7 +11,7 @@ mod factory_tests {
     use coralswap_shared::auth_args;
     use coralswap_shared::test_support as auth;
     use soroban_sdk::{
-        symbol_short, testutils::Address as _, testutils::Events, Address, Bytes, BytesN, IntoVal,
+        testutils::Address as _, testutils::Events, Address, Bytes, BytesN, IntoVal, Map, Symbol,
         TryFromVal, Val, Vec,
     };
     use std::fs;
@@ -27,7 +27,40 @@ mod factory_tests {
             let topics = <Vec<Val>>::try_from_val(env, &topics).unwrap();
             out.push_back((factory.clone(), topics, data));
         }
-        assert_eq!(env.events().all(), out);
+        let all_events = env.events().all().events();
+        let mut factory_events = Vec::new(env);
+        for i in 0..all_events.len() {
+            let event = all_events.get(i).unwrap();
+            if event.0 == *factory {
+                factory_events.push_back(event);
+            }
+        }
+        assert_eq!(factory_events, out);
+    }
+
+    fn assert_factory_event_emitted(
+        env: &Env,
+        factory: &Address,
+        entrypoint: &str,
+        topic: &str,
+    ) {
+        let all_events = env.events().all().events();
+        let expected_topic: Val = Symbol::new(env, topic).into_val(env);
+        for i in 0..all_events.len() {
+            let event = all_events.get(i).unwrap();
+            if event.0 == *factory && event.1.get(0) == Some(expected_topic.clone()) {
+                return;
+            }
+        }
+        panic!("{entrypoint} completed without emitting Factory event {topic}");
+    }
+
+    fn event_data(env: &Env, fields: &[(&str, Val)]) -> Val {
+        let mut data = Map::<Symbol, Val>::new(env);
+        for (name, value) in fields {
+            data.set(Symbol::new(env, name), value.clone());
+        }
+        data.into_val(env)
     }
 
     fn load_wasm(file_name: &str) -> std::vec::Vec<u8> {
@@ -49,10 +82,17 @@ mod factory_tests {
         );
     }
 
-    /// Helper: sets up a fresh Env, deploys the factory, initializes it with
-    /// real pair / LP-token WASM hashes, and returns commonly-needed handles.
-    fn setup_env<'a>() -> (Env, FactoryClient<'a>, Address, Address, Address, Address, Vec<Address>)
-    {
+    fn setup_env_uninitialized<'a>() -> (
+        Env,
+        FactoryClient<'a>,
+        Address,
+        Address,
+        Address,
+        Address,
+        Vec<Address>,
+        BytesN<32>,
+        BytesN<32>,
+    ) {
         let env = Env::default();
         // BLANKET MOCK (issue #314): factory deployment and fee arithmetic, not authorization.
         // Guards are covered by the per-contract `auth_matrix` module.
@@ -64,7 +104,7 @@ mod factory_tests {
         let signer_1 = Address::generate(&env);
         let signer_2 = Address::generate(&env);
         let signer_3 = Address::generate(&env);
-        let fee_to_setter = Address::generate(&env);
+        let fee_to_setter = signer_1.clone();
 
         // Upload real WASM so deployer().deploy() produces working contracts.
         let pair_wasm = load_wasm("coralswap_pair.wasm");
@@ -76,6 +116,37 @@ mod factory_tests {
 
         let signers = Vec::from_array(&env, [signer_1.clone(), signer_2.clone(), signer_3.clone()]);
 
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+
+        (
+            env,
+            client,
+            token_a,
+            token_b,
+            factory_address,
+            fee_to_setter,
+            signers,
+            pair_wasm_hash,
+            lp_token_wasm_hash,
+        )
+    }
+
+    /// Helper: sets up a fresh Env, deploys the factory, initializes it with
+    /// real pair / LP-token WASM hashes, and returns commonly-needed handles.
+    fn setup_env<'a>() -> (Env, FactoryClient<'a>, Address, Address, Address, Address, Vec<Address>)
+    {
+        let (
+            env,
+            client,
+            token_a,
+            token_b,
+            factory_address,
+            fee_to_setter,
+            signers,
+            pair_wasm_hash,
+            lp_token_wasm_hash,
+        ) = setup_env_uninitialized();
         client.initialize(
             &signers,
             &pair_wasm_hash,
@@ -83,9 +154,6 @@ mod factory_tests {
             &lp_token_wasm_hash,
             &fee_to_setter,
         );
-
-        let token_a = Address::generate(&env);
-        let token_b = Address::generate(&env);
 
         (env, client, token_a, token_b, factory_address, fee_to_setter, signers)
     }
@@ -97,22 +165,42 @@ mod factory_tests {
         let env = Env::default();
         let factory_address = env.register(Factory, ());
         let client = FactoryClient::new(&env, &factory_address);
-        let fee_to_setter = Address::generate(&env);
-
         let signer_1 = Address::generate(&env);
         let signer_2 = Address::generate(&env);
         let signer_3 = Address::generate(&env);
+        let fee_to_setter = signer_1.clone();
 
         let pair_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
         let lp_token_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
 
         // Should succeed
+        let signers = Vec::from_array(&env, [signer_1, signer_2, signer_3]);
         client.initialize(
-            &Vec::from_array(&env, [signer_1, signer_2, signer_3]),
+            &signers,
             &pair_wasm_hash,
             &pair_wasm_hash,
             &lp_token_wasm_hash,
             &fee_to_setter,
+        );
+        assert_emitted(
+            &env,
+            &factory_address,
+            std::vec![(
+                (Symbol::new(&env, "initialized"),).into_val(&env),
+                event_data(
+                    &env,
+                    &[
+                        ("signers", signers.into_val(&env)),
+                        ("pair_wasm_hash", pair_wasm_hash.clone().into_val(&env)),
+                        (
+                            "concentrated_pair_wasm_hash",
+                            pair_wasm_hash.clone().into_val(&env),
+                        ),
+                        ("lp_token_wasm_hash", lp_token_wasm_hash.clone().into_val(&env)),
+                        ("fee_to_setter", fee_to_setter.clone().into_val(&env)),
+                    ],
+                ),
+            )],
         );
 
         // Verify state after init
@@ -150,8 +238,6 @@ mod factory_tests {
         let env = Env::default();
         let factory_address = env.register(Factory, ());
         let client = FactoryClient::new(&env, &factory_address);
-        let fee_to_setter = Address::generate(&env);
-
         let pair_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
         let lp_token_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
 
@@ -197,9 +283,8 @@ mod factory_tests {
         let env = Env::default();
         let factory_address = env.register(Factory, ());
         let client = FactoryClient::new(&env, &factory_address);
-        let fee_to_setter = Address::generate(&env);
-
         let signer = Address::generate(&env);
+        let fee_to_setter = signer.clone();
         let pair_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
         let lp_token_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
 
@@ -220,8 +305,6 @@ mod factory_tests {
         let env = Env::default();
         let factory_address = env.register(Factory, ());
         let client = FactoryClient::new(&env, &factory_address);
-        let fee_to_setter = Address::generate(&env);
-
         let pair_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
         let lp_token_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
 
@@ -230,6 +313,7 @@ mod factory_tests {
         for _ in 0..10 {
             signers.push_back(Address::generate(&env));
         }
+        let fee_to_setter = signers.get(0).unwrap();
 
         client.initialize(
             &signers,
@@ -260,6 +344,14 @@ mod factory_tests {
         // signers; unregistered addresses are rejected with Unauthorized.
         let quorum = Vec::from_array(&env, [signers.get(0).unwrap(), signers.get(1).unwrap()]);
         client.propose_upgrade(&quorum, &new_hash);
+        assert_emitted(
+            &env,
+            &client.address,
+            std::vec![(
+                (Symbol::new(&env, "upgrade_proposed"), new_hash.clone()).into_val(&env),
+                ().into_val(&env),
+            )],
+        );
     }
 
     #[test]
@@ -289,8 +381,45 @@ mod factory_tests {
         let quorum = Vec::from_array(&env, [signers.get(0).unwrap(), signers.get(1).unwrap()]);
         client.propose_upgrade(&quorum, &new_hash);
         client.cancel_upgrade(&quorum);
+        assert_emitted(
+            &env,
+            &client.address,
+            std::vec![(
+                (Symbol::new(&env, "upgrade_cancelled"), new_hash).into_val(&env),
+                ().into_val(&env),
+            )],
+        );
         let result = client.try_execute_upgrade();
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_execute_upgrade_emits_new_protocol_version() {
+        let (env, client, _, _, _, _, signers) = setup_env();
+        let factory_wasm = load_wasm("coralswap_factory.wasm");
+        let new_hash =
+            env.deployer().upload_contract_wasm(Bytes::from_slice(&env, &factory_wasm));
+        let quorum = Vec::from_array(&env, [signers.get(0).unwrap(), signers.get(1).unwrap()]);
+        client.propose_upgrade(&quorum, &new_hash);
+        let proposed_at = env.ledger().sequence();
+        env.ledger()
+            .set_sequence_number(proposed_at + crate::upgrade::UPGRADE_DELAY_LEDGERS);
+
+        client.execute_upgrade();
+        assert_emitted(
+            &env,
+            &client.address,
+            std::vec![(
+                (Symbol::new(&env, "upgrade_executed"),).into_val(&env),
+                event_data(
+                    &env,
+                    &[(
+                        "new_version",
+                        (coralswap_shared::PROTOCOL_VERSION + 1).into_val(&env),
+                    )],
+                ),
+            )],
+        );
     }
 
     #[test]
@@ -314,6 +443,7 @@ mod factory_tests {
         let s1 = Address::generate(&env);
         let s2 = Address::generate(&env);
         let s3 = Address::generate(&env);
+        let fee_to_setter = s1.clone();
         client.initialize(
             &Vec::from_array(&env, [s1, s2, s3]),
             &pair_wasm_hash,
@@ -357,9 +487,25 @@ mod factory_tests {
 
     #[test]
     fn test_create_pair_happy_path() {
-        let (env, client, token_a, token_b, _, _, _) = setup_env();
+        let (env, client, token_a, token_b, factory, _, _) = setup_env();
 
         let pair_addr = client.create_pair(&token_a, &token_b);
+        let (token_0, token_1) =
+            if token_a < token_b { (token_a.clone(), token_b.clone()) } else { (token_b.clone(), token_a.clone()) };
+        assert_emitted(
+            &env,
+            &factory,
+            std::vec![(
+                (Symbol::new(&env, "pair_created"), token_0, token_1).into_val(&env),
+                event_data(
+                    &env,
+                    &[
+                        ("pair", pair_addr.clone().into_val(&env)),
+                        ("pair_index", 0u32.into_val(&env)),
+                    ],
+                ),
+            )],
+        );
 
         // The returned pair address should be retrievable via get_pair.
         let stored = client.get_pair(&token_a, &token_b);
@@ -494,28 +640,62 @@ mod factory_tests {
 
     #[test]
     fn test_pause_authorized_signers_succeeds() {
-        let (env, client, _, _, _, _, signers) = setup_env();
-        // setup_env registers 3 signers; pause() requires at least one of the
-        // provided signers to be a registered one. Threshold = ceil(3/2) = 2.
+        let (env, client, _, _, factory, _, signers) = setup_env();
+        // setup_env registers 3 signers; the strict-majority threshold is 2.
         let s1 = signers.get(0).unwrap();
         let s2 = signers.get(1).unwrap();
-        client.pause(&Vec::from_array(&env, [s1, s2]));
+        client.pause(&Vec::from_array(&env, [s1.clone(), s2.clone()]));
+        assert_emitted(
+            &env,
+            &factory,
+            std::vec![(
+                (Symbol::new(&env, "paused"),).into_val(&env),
+                event_data(
+                    &env,
+                    &[
+                        (
+                            "authority_kind",
+                            crate::events::AuthorityKind::Multisig.into_val(&env),
+                        ),
+                        ("signers", Vec::from_array(&env, [s1, s2]).into_val(&env)),
+                    ],
+                ),
+            )],
+        );
         assert!(client.is_paused());
     }
 
     #[test]
     fn test_unpause_authorized_signers_succeeds() {
-        let (env, client, _, _, _, _, signers) = setup_env();
+        let (env, client, _, _, factory, _, signers) = setup_env();
         let s1 = signers.get(0).unwrap();
         let s2 = signers.get(1).unwrap();
-        client.pause(&Vec::from_array(&env, [s1.clone(), s2.clone()]));
-        client.unpause(&Vec::from_array(&env, [s1, s2]));
+        let auth_signers = Vec::from_array(&env, [s1, s2]);
+        client.pause(&auth_signers);
+        client.unpause(&auth_signers);
+        assert_emitted(
+            &env,
+            &factory,
+            std::vec![(
+                (Symbol::new(&env, "unpaused"),).into_val(&env),
+                event_data(
+                    &env,
+                    &[
+                        (
+                            "authority_kind",
+                            crate::events::AuthorityKind::Multisig.into_val(&env),
+                        ),
+                        ("signers", auth_signers.into_val(&env)),
+                    ],
+                ),
+            )],
+        );
         assert!(!client.is_paused());
     }
 
     #[test]
-    fn test_resume_authorized_signers_succeeds_and_emits_resumed_event() {
-        let (env, client, _, _, _, _, signers) = setup_env();
+    fn test_resume_authorized_signers_succeeds_and_emits_one_unpaused_event() {
+        let (env, client, _, _, factory, _, signers) = setup_env();
         let s1 = signers.get(0).unwrap();
         let s2 = signers.get(1).unwrap();
         let auth_signers = Vec::from_array(&env, [s1, s2]);
@@ -524,8 +704,23 @@ mod factory_tests {
         assert!(client.is_paused());
 
         client.resume(&auth_signers);
-        let all = env.events().all();
-        assert_eq!(all.events().len(), 2, "resume must emit unpaused and resumed events");
+        assert_emitted(
+            &env,
+            &factory,
+            std::vec![(
+                (Symbol::new(&env, "unpaused"),).into_val(&env),
+                event_data(
+                    &env,
+                    &[
+                        (
+                            "authority_kind",
+                            crate::events::AuthorityKind::Multisig.into_val(&env),
+                        ),
+                        ("signers", auth_signers.into_val(&env)),
+                    ],
+                ),
+            )],
+        );
         assert!(!client.is_paused());
     }
 
@@ -535,6 +730,17 @@ mod factory_tests {
         client.create_pair(&token_a, &token_b);
 
         client.sync();
+        assert_emitted(
+            &env,
+            &client.address,
+            std::vec![(
+                (Symbol::new(&env, "sync"),).into_val(&env),
+                event_data(
+                    &env,
+                    &[("paused", false.into_val(&env)), ("pair_count", 1u32.into_val(&env))],
+                ),
+            )],
+        );
         let all = env.events().all();
         assert_eq!(all.events().len(), 1, "sync must publish exactly one sync heartbeat event");
 
@@ -544,6 +750,17 @@ mod factory_tests {
         assert!(client.is_paused());
 
         client.sync();
+        assert_emitted(
+            &env,
+            &client.address,
+            std::vec![(
+                (Symbol::new(&env, "sync"),).into_val(&env),
+                event_data(
+                    &env,
+                    &[("paused", true.into_val(&env)), ("pair_count", 1u32.into_val(&env))],
+                ),
+            )],
+        );
         let all_paused = env.events().all();
         assert_eq!(
             all_paused.events().len(),
@@ -554,14 +771,13 @@ mod factory_tests {
 
     // ── Pair freeze (incident response, gated by the fee_to admin) ──────────
 
-    /// Asserts the last invocation published exactly one freeze/unfreeze event
-    /// with the full `PairFrozenEvent { pair, by, ledger }` payload: the pair
-    /// as the indexed topic, the authorizing admin, and the ledger it fired on.
+    /// Asserts the full authority context and signer list for one freeze event.
     fn assert_pair_freeze_event(
         env: &Env,
         factory: &Address,
         pair: &Address,
-        by: &Address,
+        authority_kind: crate::events::AuthorityKind,
+        signers: &Vec<Address>,
         event_symbol: &str,
     ) {
         let mut topics: Vec<Val> = Vec::new(env);
@@ -569,16 +785,17 @@ mod factory_tests {
         topics.push_back(pair.clone().into_val(env));
 
         let mut data = soroban_sdk::Map::<soroban_sdk::Symbol, Val>::new(env);
-        data.set(soroban_sdk::Symbol::new(env, "by"), by.clone().into_val(env));
+        data.set(
+            soroban_sdk::Symbol::new(env, "authority_kind"),
+            authority_kind.into_val(env),
+        );
+        data.set(soroban_sdk::Symbol::new(env, "signers"), signers.clone().into_val(env));
         data.set(soroban_sdk::Symbol::new(env, "ledger"), env.ledger().sequence().into_val(env));
 
-        let expected: Vec<(Address, Vec<Val>, Val)> =
-            Vec::from_array(env, [(factory.clone(), topics, data.into_val(env))]);
-
-        assert_eq!(
-            env.events().all(),
-            expected,
-            "{event_symbol} must carry pair/by/ledger exactly"
+        assert_emitted(
+            env,
+            factory,
+            std::vec![(topics.into_val(env), data.into_val(env))],
         );
     }
 
@@ -595,7 +812,8 @@ mod factory_tests {
             &env,
             &factory_address,
             &pair_addr,
-            &fee_to_setter,
+            crate::events::AuthorityKind::Setter,
+            &guardian,
             "pair_frozen_event",
         );
         assert!(client.is_pair_frozen(&pair_addr));
@@ -605,7 +823,8 @@ mod factory_tests {
             &env,
             &factory_address,
             &pair_addr,
-            &signers.get(0).unwrap(),
+            crate::events::AuthorityKind::Multisig,
+            &signers,
             "pair_unfrozen_event",
         );
         assert!(!client.is_pair_frozen(&pair_addr));
@@ -641,10 +860,18 @@ mod factory_tests {
     /// The signer quorum can freeze too, without the `fee_to_setter`.
     #[test]
     fn test_freeze_pair_accepts_the_signer_quorum() {
-        let (_env, client, token_a, token_b, _, _, signers) = setup_env();
+        let (env, client, token_a, token_b, factory, _, signers) = setup_env();
         let pair_addr = client.create_pair(&token_a, &token_b);
 
         client.freeze_pair(&signers, &pair_addr);
+        assert_pair_freeze_event(
+            &env,
+            &factory,
+            &pair_addr,
+            crate::events::AuthorityKind::Multisig,
+            &signers,
+            "pair_frozen_event",
+        );
         assert!(client.is_pair_frozen(&pair_addr));
     }
 
@@ -717,8 +944,6 @@ mod factory_tests {
         // Do NOT mock_all_auths — we want real auth enforcement.
         let factory_address = env.register(Factory, ());
         let client = FactoryClient::new(&env, &factory_address);
-        let fee_to_setter = Address::generate(&env);
-
         let pair_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
         let lp_token_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
 
@@ -726,6 +951,7 @@ mod factory_tests {
         let s1 = Address::generate(&env);
         let s2 = Address::generate(&env);
         let s3 = Address::generate(&env);
+        let fee_to_setter = s1.clone();
         client.initialize(
             &Vec::from_array(&env, [s1, s2, s3]),
             &pair_wasm_hash,
@@ -787,9 +1013,9 @@ mod factory_tests {
 
     #[test]
     fn test_set_fee_to_setter() {
-        let (env, client, _, _, _, fee_to_setter, _) = setup_env();
+        let (env, client, _, _, _, fee_to_setter, signers) = setup_env();
 
-        let new_setter = Address::generate(&env);
+        let new_setter = signers.get(1).unwrap();
         client.set_fee_to_setter(&fee_to_setter, &new_setter);
         assert_eq!(client.fee_to_setter(), Some(new_setter));
     }
@@ -938,7 +1164,82 @@ mod factory_tests {
         // valid: fee_bps = 20 (≤ 30), recipient set
         let result = client.try_set_fee_to(&fee_to_setter, &Some(fee_recipient.clone()), &20u32);
         assert!(result.is_ok(), "valid fee update must succeed");
+        assert_emitted(
+            &env,
+            &client.address,
+            std::vec![
+                (
+                    (Symbol::new(&env, "fee_to_set"),).into_val(&env),
+                    event_data(&env, &[("fee_to", Some(fee_recipient.clone()).into_val(&env))]),
+                ),
+                (
+                    (Symbol::new(&env, "protocol_fee_updated"),).into_val(&env),
+                    event_data(
+                        &env,
+                        &[
+                            ("old_fee_to", None::<Address>.into_val(&env)),
+                            ("new_fee_to", Some(fee_recipient.clone()).into_val(&env)),
+                            ("old_fee_bps", 0u32.into_val(&env)),
+                            ("new_fee_bps", 20u32.into_val(&env)),
+                        ],
+                    ),
+                ),
+            ],
+        );
         assert_eq!(client.fee_to(), Some(fee_recipient));
+    }
+
+    #[test]
+    fn test_set_fee_to_setter_emits_old_and_new_setter() {
+        let (env, client, _, _, _, old_setter, signers) = setup_env();
+        let new_setter = signers.get(1).unwrap();
+        client.set_fee_to_setter(&old_setter, &new_setter);
+        assert_emitted(
+            &env,
+            &client.address,
+            std::vec![(
+                (Symbol::new(&env, "fee_to_setter_changed"),).into_val(&env),
+                event_data(
+                    &env,
+                    &[
+                        ("old_setter", old_setter.into_val(&env)),
+                        ("new_setter", new_setter.into_val(&env)),
+                    ],
+                ),
+            )],
+        );
+    }
+
+    #[test]
+    fn test_set_fee_config_emits_exact_fee_transition() {
+        let (env, client, _, _, _, setter, _) = setup_env();
+        let first = Address::generate(&env);
+        let next = Address::generate(&env);
+        client.set_fee_config(&setter, &Some(first.clone()), &10u32);
+
+        client.set_fee_config(&setter, &Some(next.clone()), &15u32);
+        assert_emitted(
+            &env,
+            &client.address,
+            std::vec![
+                (
+                    (Symbol::new(&env, "fee_to_set"),).into_val(&env),
+                    event_data(&env, &[("fee_to", Some(next.clone()).into_val(&env))]),
+                ),
+                (
+                    (Symbol::new(&env, "protocol_fee_updated"),).into_val(&env),
+                    event_data(
+                        &env,
+                        &[
+                            ("old_fee_to", Some(first).into_val(&env)),
+                            ("new_fee_to", Some(next).into_val(&env)),
+                            ("old_fee_bps", 10u32.into_val(&env)),
+                            ("new_fee_bps", 15u32.into_val(&env)),
+                        ],
+                    ),
+                ),
+            ],
+        );
     }
 
     // ── Issue #311: no silently-zeroed protocol fee ─────────────────────────
@@ -978,10 +1279,21 @@ mod factory_tests {
             &env,
             &client.address,
             std::vec![
-                ((symbol_short!("fee_to"),).into_val(&env), None::<Address>.into_val(&env),),
                 (
-                    (symbol_short!("fee_upd"),).into_val(&env),
-                    (20u32, 0u32, None::<Address>).into_val(&env),
+                    (Symbol::new(&env, "fee_to_set"),).into_val(&env),
+                    event_data(&env, &[("fee_to", None::<Address>.into_val(&env))]),
+                ),
+                (
+                    (Symbol::new(&env, "protocol_fee_updated"),).into_val(&env),
+                    event_data(
+                        &env,
+                        &[
+                            ("old_fee_to", Some(fee_recipient).into_val(&env)),
+                            ("new_fee_to", None::<Address>.into_val(&env)),
+                            ("old_fee_bps", 20u32.into_val(&env)),
+                            ("new_fee_bps", 0u32.into_val(&env)),
+                        ],
+                    ),
                 ),
             ],
         );
@@ -1026,10 +1338,21 @@ mod factory_tests {
             &env,
             &client.address,
             std::vec![
-                ((symbol_short!("fee_to"),).into_val(&env), Some(second.clone()).into_val(&env),),
                 (
-                    (symbol_short!("fee_upd"),).into_val(&env),
-                    (10u32, 25u32, Some(second)).into_val(&env),
+                    (Symbol::new(&env, "fee_to_set"),).into_val(&env),
+                    event_data(&env, &[("fee_to", Some(second.clone()).into_val(&env))]),
+                ),
+                (
+                    (Symbol::new(&env, "protocol_fee_updated"),).into_val(&env),
+                    event_data(
+                        &env,
+                        &[
+                            ("old_fee_to", Some(first).into_val(&env)),
+                            ("new_fee_to", Some(second).into_val(&env)),
+                            ("old_fee_bps", 10u32.into_val(&env)),
+                            ("new_fee_bps", 25u32.into_val(&env)),
+                        ],
+                    ),
                 ),
             ],
         );
@@ -1094,8 +1417,15 @@ mod factory_tests {
             &env,
             &client.address,
             std::vec![(
-                (symbol_short!("pair_fee"), pair.clone()).into_val(&env),
-                (40u32, 0u32, env.ledger().sequence()).into_val(&env),
+                (Symbol::new(&env, "pair_fee_override_set"), pair.clone()).into_val(&env),
+                event_data(
+                    &env,
+                    &[
+                        ("old_fee_bps", 40u32.into_val(&env)),
+                        ("new_fee_bps", 0u32.into_val(&env)),
+                        ("ledger", env.ledger().sequence().into_val(&env)),
+                    ],
+                ),
             )],
         );
     }
@@ -1141,13 +1471,13 @@ mod factory_tests {
         let factory_address = env.register(Factory, ());
         let client = FactoryClient::new(&env, &factory_address);
 
-        let fee_to_setter = Address::generate(&env);
         let dummy_pair_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
         let dummy_lp_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
         let signers = Vec::from_array(
             &env,
             [Address::generate(&env), Address::generate(&env), Address::generate(&env)],
         );
+        let fee_to_setter = signers.get(0).unwrap();
         client.initialize(
             &signers,
             &dummy_pair_wasm,
@@ -1169,6 +1499,21 @@ mod factory_tests {
 
         // 5 bps is well within the 100 bps cap (issue example: USDC/EURC @ 5 bps).
         client.set_pair_fee(&fee_to_setter, &pair, &5u32);
+        assert_emitted(
+            &env,
+            &client.address,
+            std::vec![(
+                (Symbol::new(&env, "pair_fee_override_set"), pair.clone()).into_val(&env),
+                event_data(
+                    &env,
+                    &[
+                        ("old_fee_bps", 0u32.into_val(&env)),
+                        ("new_fee_bps", 5u32.into_val(&env)),
+                        ("ledger", env.ledger().sequence().into_val(&env)),
+                    ],
+                ),
+            )],
+        );
 
         assert_eq!(client.get_pair_fee_override(&pair), Some(5u32));
     }
@@ -1524,6 +1869,21 @@ mod factory_tests {
             auth_args!(&env, fee_to_setter.clone(), pair_addr.clone(), true),
         );
         client.set_pair_lp_token_paused(&fee_to_setter, &pair_addr, &true);
+        assert_emitted(
+            &env,
+            &factory_address,
+            std::vec![(
+                (Symbol::new(&env, "pair_lp_token_pause_changed"), pair_addr.clone())
+                    .into_val(&env),
+                event_data(
+                    &env,
+                    &[
+                        ("setter", fee_to_setter.clone().into_val(&env)),
+                        ("paused", true.into_val(&env)),
+                    ],
+                ),
+            )],
+        );
         auth::assert_authorized(
             &env,
             &fee_to_setter,
@@ -1578,6 +1938,21 @@ mod factory_tests {
             auth_args!(&env, fee_to_setter.clone(), pair_addr.clone(), 500u32),
         );
         client.set_pair_stale_threshold(&fee_to_setter, &pair_addr, &500u32);
+        assert_emitted(
+            &env,
+            &factory_address,
+            std::vec![(
+                (Symbol::new(&env, "pair_stale_threshold_changed"), pair_addr.clone())
+                    .into_val(&env),
+                event_data(
+                    &env,
+                    &[
+                        ("setter", fee_to_setter.clone().into_val(&env)),
+                        ("threshold", 500u32.into_val(&env)),
+                    ],
+                ),
+            )],
+        );
         auth::assert_authorized(
             &env,
             &fee_to_setter,
@@ -1599,6 +1974,26 @@ mod factory_tests {
 
         auth::allow_nothing(&env);
         assert!(client.try_set_pair_stale_threshold(&fee_to_setter, &pair_addr, &500u32).is_err());
+    }
+
+    #[test]
+    fn test_deposit_protocol_fee_emits_exact_collection_event() {
+        let (env, client, token_a, token_b, factory_address, fee_to_setter, _) = setup_env();
+        let pair_addr = client.create_pair(&token_a, &token_b);
+        let fee_recipient = Address::generate(&env);
+        client.set_fee_to(&fee_to_setter, &Some(fee_recipient), &10u32);
+
+        let token = Address::generate(&env);
+        client.deposit_protocol_fee(&pair_addr, &token, &25i128);
+        assert_emitted(
+            &env,
+            &factory_address,
+            std::vec![(
+                (Symbol::new(&env, "protocol_fee_collected"), token.clone()).into_val(&env),
+                event_data(&env, &[("amount", 25i128.into_val(&env))]),
+            )],
+        );
+        assert_eq!(client.get_protocol_fee_balance(&token), 25i128);
     }
 
     #[test]
@@ -1685,5 +2080,112 @@ mod factory_tests {
         let (_env, client, _, _, _, _, _) = setup_env();
 
         assert_eq!(client.try_protocol_version(), Ok(Ok(coralswap_shared::PROTOCOL_VERSION)));
+    }
+
+    #[test]
+    fn test_every_state_changing_factory_entrypoint_emits_an_event() {
+        let (
+            env,
+            client,
+            token_a,
+            token_b,
+            factory,
+            setter,
+            signers,
+            pair_wasm_hash,
+            lp_token_wasm_hash,
+        ) = setup_env_uninitialized();
+        client.initialize(
+            &signers,
+            &pair_wasm_hash,
+            &pair_wasm_hash,
+            &lp_token_wasm_hash,
+            &setter,
+        );
+        assert_factory_event_emitted(&env, &factory, "initialize", "initialized");
+
+        let pair = client.create_pair(&token_a, &token_b);
+        assert_factory_event_emitted(&env, &factory, "create_pair", "pair_created");
+
+        client.pause(&signers);
+        assert_factory_event_emitted(&env, &factory, "pause", "paused");
+        client.unpause(&signers);
+        assert_factory_event_emitted(&env, &factory, "unpause", "unpaused");
+        client.resume(&signers);
+        assert_factory_event_emitted(&env, &factory, "resume", "unpaused");
+        client.sync();
+        assert_factory_event_emitted(&env, &factory, "sync", "sync");
+
+        client.freeze_pair(&Vec::from_array(&env, [setter.clone()]), &pair);
+        assert_factory_event_emitted(&env, &factory, "freeze_pair", "pair_frozen_event");
+        client.unfreeze_pair(&signers, &pair);
+        assert_factory_event_emitted(&env, &factory, "unfreeze_pair", "pair_unfrozen_event");
+
+        let fee_recipient = Address::generate(&env);
+        client.set_fee_to(&setter, &Some(fee_recipient.clone()), &10u32);
+        assert_factory_event_emitted(&env, &factory, "set_fee_to", "fee_to_set");
+        client.set_fee_config(&setter, &Some(fee_recipient), &15u32);
+        assert_factory_event_emitted(&env, &factory, "set_fee_config", "fee_to_set");
+
+        let new_setter = signers.get(1).unwrap();
+        client.set_fee_to_setter(&setter, &new_setter);
+        assert_factory_event_emitted(&env, &factory, "set_fee_to_setter", "fee_to_setter_changed");
+        client.set_pair_fee(&new_setter, &pair, &5u32);
+        assert_factory_event_emitted(&env, &factory, "set_pair_fee", "pair_fee_override_set");
+        client.set_pair_lp_token_paused(&new_setter, &pair, &true);
+        assert_factory_event_emitted(
+            &env,
+            &factory,
+            "set_pair_lp_token_paused",
+            "pair_lp_token_pause_changed",
+        );
+        client.set_pair_stale_threshold(&new_setter, &pair, &500u32);
+        assert_factory_event_emitted(
+            &env,
+            &factory,
+            "set_pair_stale_threshold",
+            "pair_stale_threshold_changed",
+        );
+
+        let token = Address::generate(&env);
+        client.deposit_protocol_fee(&pair, &token, &1i128);
+        assert_factory_event_emitted(
+            &env,
+            &factory,
+            "deposit_protocol_fee",
+            "protocol_fee_collected",
+        );
+
+        let quorum = Vec::from_array(&env, [signers.get(0).unwrap(), signers.get(1).unwrap()]);
+        let pair_hash = client.get_pair_wasm_hash();
+        client.propose_upgrade(&quorum, &pair_hash);
+        assert_factory_event_emitted(&env, &factory, "propose_upgrade", "upgrade_proposed");
+        client.cancel_upgrade(&quorum);
+        assert_factory_event_emitted(&env, &factory, "cancel_upgrade", "upgrade_cancelled");
+
+        let target = env.register(super::proposal::TargetContract, ());
+        let proposal_id = client.create_proposal(
+            &quorum,
+            &target,
+            &Symbol::new(&env, "ping"),
+            &Vec::new(&env),
+        );
+        assert_factory_event_emitted(&env, &factory, "create_proposal", "proposal_created");
+        client.queue_proposal(&proposal_id);
+        assert_factory_event_emitted(&env, &factory, "queue_proposal", "proposal_queued");
+        let queued_at = env.ledger().sequence();
+        env.ledger()
+            .set_sequence_number(queued_at + crate::proposal::PROPOSAL_DELAY_LEDGERS);
+        client.execute_proposal(&proposal_id);
+        assert_factory_event_emitted(&env, &factory, "execute_proposal", "proposal_executed");
+
+        let factory_wasm = load_wasm("coralswap_factory.wasm");
+        let factory_hash =
+            env.deployer().upload_contract_wasm(Bytes::from_slice(&env, &factory_wasm));
+        client.propose_upgrade(&quorum, &factory_hash);
+        let proposed_at = env.ledger().sequence();
+        env.ledger().set_sequence_number(proposed_at + crate::upgrade::UPGRADE_DELAY_LEDGERS);
+        client.execute_upgrade();
+        assert_factory_event_emitted(&env, &factory, "execute_upgrade", "upgrade_executed");
     }
 }
