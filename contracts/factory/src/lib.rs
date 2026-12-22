@@ -221,12 +221,18 @@ impl Factory {
     /// without deploying anything (issue #383).
     ///
     /// Mirrors the salt derivation in [`Factory::create_pair`] exactly:
-    /// tokens are canonically sorted, the salt is
+    /// tokens are canonically sorted (`token_0 < token_1`), the salt is
     /// `sha256(xdr(token_0) || xdr(token_1))`, and the address is derived
-    /// from the current contract as deployer. Soroban contract addresses are
-    /// deterministic in (deployer, salt), so the returned address equals the
-    /// address `create_pair` will deploy (or has deployed) for the same
-    /// token pair — enabling off-chain pool discovery without a factory call.
+    /// from the current contract as deployer.
+    ///
+    /// # Collision Model (#334)
+    /// Soroban `Address::to_xdr` produces a canonical, fixed-format XDR
+    /// `SCAddress` encoding, and SHA-256 provides 256-bit collision
+    /// resistance over the sorted concatenation `xdr(token_0) || xdr(token_1)`.
+    /// The realistic duplicate-salt path is re-creating an already deployed
+    /// pair (in either `(A, B)` or `(B, A)` order), which is rejected early
+    /// with [`FactoryError::PairExists`] before `deployer().with_current_contract(...)`
+    /// is called, leaving no dangling storage.
     ///
     /// Errors with `IdenticalTokens` when both arguments are equal, matching
     /// `create_pair`.
