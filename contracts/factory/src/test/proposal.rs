@@ -51,7 +51,7 @@ fn setup() -> (Env, FactoryClient<'static>, Vec<Address>) {
 
     let pair_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
     let lp_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
-    let fee_setter = Address::generate(&env);
+    let fee_setter = signers.get(0).unwrap();
 
     client.initialize(&signers, &pair_wasm, &pair_wasm, &lp_wasm, &fee_setter);
     (env, client, signers)

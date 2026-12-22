@@ -10,7 +10,12 @@
 
 use soroban_sdk::{testutils::Address as _, Address, Bytes, BytesN, Env, Vec};
 
-use crate::{errors::FactoryError, governance::quorum_threshold, Factory, FactoryClient};
+use crate::{
+    errors::FactoryError,
+    governance::{quorum_threshold, verify_multisig},
+    Factory,
+    FactoryClient,
+};
 
 /// Every governance function that is gated by `verify_multisig`.
 #[derive(Clone, Copy, Debug)]
@@ -45,7 +50,8 @@ fn fresh(n: u32) -> (Env, FactoryClient<'static>, Vec<Address>) {
     }
     let pair_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
     let lp_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
-    client.initialize(&signers, &pair_wasm, &pair_wasm, &lp_wasm, &Address::generate(&env));
+    let fee_to_setter = signers.get(0).unwrap();
+    client.initialize(&signers, &pair_wasm, &pair_wasm, &lp_wasm, &fee_to_setter);
     (env, client, signers)
 }
 
@@ -97,6 +103,19 @@ fn test_quorum_threshold_table() {
     for (n, q) in expected {
         assert_eq!(quorum_threshold(n), q, "quorum for n = {n}");
     }
+}
+
+#[test]
+fn test_legacy_duplicate_registered_signers_count_as_distinct_addresses() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+    let legacy_set =
+        Vec::from_array(&env, [first.clone(), first.clone(), first.clone(), second.clone()]);
+    let signatures = Vec::from_array(&env, [first, second]);
+
+    assert_eq!(verify_multisig(&env, &legacy_set, &signatures), Ok(()));
 }
 
 #[test]
@@ -326,7 +345,8 @@ fn test_quorum_by_count_without_signatures_fails() {
     let signers = Vec::from_array(&env, [Address::generate(&env)]);
     let pair_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
     let lp_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
-    c.initialize(&signers, &pair_wasm, &pair_wasm, &lp_wasm, &Address::generate(&env));
+    let fee_to_setter = signers.get(0).unwrap();
+    c.initialize(&signers, &pair_wasm, &pair_wasm, &lp_wasm, &fee_to_setter);
 
     assert!(c.try_pause(&signers).is_err(), "unsigned quorum must not pause");
     assert!(!c.is_paused());

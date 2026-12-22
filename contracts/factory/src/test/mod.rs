@@ -64,7 +64,7 @@ mod factory_tests {
         let signer_1 = Address::generate(&env);
         let signer_2 = Address::generate(&env);
         let signer_3 = Address::generate(&env);
-        let fee_to_setter = Address::generate(&env);
+        let fee_to_setter = signer_1.clone();
 
         // Upload real WASM so deployer().deploy() produces working contracts.
         let pair_wasm = load_wasm("coralswap_pair.wasm");
@@ -97,11 +97,11 @@ mod factory_tests {
         let env = Env::default();
         let factory_address = env.register(Factory, ());
         let client = FactoryClient::new(&env, &factory_address);
-        let fee_to_setter = Address::generate(&env);
 
         let signer_1 = Address::generate(&env);
         let signer_2 = Address::generate(&env);
         let signer_3 = Address::generate(&env);
+        let fee_to_setter = signer_1.clone();
 
         let pair_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
         let lp_token_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
@@ -167,6 +167,28 @@ mod factory_tests {
     }
 
     #[test]
+    fn test_initialize_rejects_duplicate_signers() {
+        let env = Env::default();
+        let factory_address = env.register(Factory, ());
+        let client = FactoryClient::new(&env, &factory_address);
+        let signer = Address::generate(&env);
+        let signers = Vec::from_array(&env, [signer.clone(), signer.clone(), signer.clone()]);
+        let pair_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
+        let lp_token_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
+
+        assert_eq!(
+            client.try_initialize(
+                &signers,
+                &pair_wasm_hash,
+                &pair_wasm_hash,
+                &lp_token_wasm_hash,
+                &signer,
+            ),
+            Err(Ok(FactoryError::DuplicateSigner))
+        );
+    }
+
+    #[test]
     fn test_initialize_too_many_signers_fails() {
         let env = Env::default();
         let factory_address = env.register(Factory, ());
@@ -197,9 +219,9 @@ mod factory_tests {
         let env = Env::default();
         let factory_address = env.register(Factory, ());
         let client = FactoryClient::new(&env, &factory_address);
-        let fee_to_setter = Address::generate(&env);
 
         let signer = Address::generate(&env);
+        let fee_to_setter = signer.clone();
         let pair_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
         let lp_token_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
 
@@ -220,7 +242,6 @@ mod factory_tests {
         let env = Env::default();
         let factory_address = env.register(Factory, ());
         let client = FactoryClient::new(&env, &factory_address);
-        let fee_to_setter = Address::generate(&env);
 
         let pair_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
         let lp_token_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
@@ -230,6 +251,7 @@ mod factory_tests {
         for _ in 0..10 {
             signers.push_back(Address::generate(&env));
         }
+        let fee_to_setter = signers.get(0).unwrap();
 
         client.initialize(
             &signers,
@@ -278,7 +300,7 @@ mod factory_tests {
         let new_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
         let quorum = Vec::from_array(&env, [signers.get(0).unwrap(), signers.get(1).unwrap()]);
         client.propose_upgrade(&quorum, &new_hash);
-        let result = client.try_execute_upgrade();
+        let result = client.try_execute_upgrade(&quorum);
         assert!(result.is_err());
     }
 
@@ -289,7 +311,7 @@ mod factory_tests {
         let quorum = Vec::from_array(&env, [signers.get(0).unwrap(), signers.get(1).unwrap()]);
         client.propose_upgrade(&quorum, &new_hash);
         client.cancel_upgrade(&quorum);
-        let result = client.try_execute_upgrade();
+        let result = client.try_execute_upgrade(&quorum);
         assert!(result.is_err());
     }
 
@@ -302,18 +324,42 @@ mod factory_tests {
     }
 
     #[test]
+    fn test_rotate_signers_emits_old_and_new_sets() {
+        let (env, client, _, _, factory_address, _, signers) = setup_env();
+        let old_set = signers.clone();
+        let quorum = Vec::from_array(&env, [signers.get(0).unwrap(), signers.get(1).unwrap()]);
+        let replacement = Vec::from_array(&env, [Address::generate(&env), Address::generate(&env)]);
+        let new_fee_setter = replacement.get(0).unwrap();
+
+        client.rotate_signers(&quorum, &replacement);
+        assert_emitted(
+            &env,
+            &factory_address,
+            std::vec![
+                (
+                    (symbol_short!("setter"),).into_val(&env),
+                    new_fee_setter.into_val(&env),
+                ),
+                (
+                    (soroban_sdk::Symbol::new(&env, "signers_rotated"),).into_val(&env),
+                    (old_set, replacement).into_val(&env),
+                ),
+            ],
+        );
+    }
+
+    #[test]
     fn test_propose_upgrade_insufficient_signers_fails() {
         let env = Env::default();
         let factory_address = env.register(Factory, ());
         let client = FactoryClient::new(&env, &factory_address);
-        let fee_to_setter = Address::generate(&env);
-
         let pair_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
         let lp_token_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
 
         let s1 = Address::generate(&env);
         let s2 = Address::generate(&env);
         let s3 = Address::generate(&env);
+        let fee_to_setter = s1.clone();
         client.initialize(
             &Vec::from_array(&env, [s1, s2, s3]),
             &pair_wasm_hash,
@@ -717,8 +763,6 @@ mod factory_tests {
         // Do NOT mock_all_auths — we want real auth enforcement.
         let factory_address = env.register(Factory, ());
         let client = FactoryClient::new(&env, &factory_address);
-        let fee_to_setter = Address::generate(&env);
-
         let pair_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
         let lp_token_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
 
@@ -726,6 +770,7 @@ mod factory_tests {
         let s1 = Address::generate(&env);
         let s2 = Address::generate(&env);
         let s3 = Address::generate(&env);
+        let fee_to_setter = s1.clone();
         client.initialize(
             &Vec::from_array(&env, [s1, s2, s3]),
             &pair_wasm_hash,
@@ -743,14 +788,13 @@ mod factory_tests {
         let env = Env::default();
         let factory_address = env.register(Factory, ());
         let client = FactoryClient::new(&env, &factory_address);
-        let fee_to_setter = Address::generate(&env);
-
         let pair_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
         let lp_token_wasm_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
 
         let s1 = Address::generate(&env);
         let s2 = Address::generate(&env);
         let s3 = Address::generate(&env);
+        let fee_to_setter = s1.clone();
         client.initialize(
             &Vec::from_array(&env, [s1, s2, s3]),
             &pair_wasm_hash,
@@ -1141,13 +1185,13 @@ mod factory_tests {
         let factory_address = env.register(Factory, ());
         let client = FactoryClient::new(&env, &factory_address);
 
-        let fee_to_setter = Address::generate(&env);
         let dummy_pair_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
         let dummy_lp_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
         let signers = Vec::from_array(
             &env,
             [Address::generate(&env), Address::generate(&env), Address::generate(&env)],
         );
+        let fee_to_setter = signers.get(0).unwrap();
         client.initialize(
             &signers,
             &dummy_pair_wasm,
@@ -1268,13 +1312,14 @@ mod factory_tests {
         let concentrated_pair_wasm_hash = BytesN::from_array(&env, &[3u8; 32]);
         let lp_token_wasm_hash = BytesN::from_array(&env, &[2u8; 32]);
         let signers = Vec::from_array(&env, [Address::generate(&env)]);
+        let fee_to_setter = signers.get(0).unwrap();
 
         client.initialize(
             &signers,
             &pair_wasm_hash,
             &concentrated_pair_wasm_hash,
             &lp_token_wasm_hash,
-            &Address::generate(&env),
+            &fee_to_setter,
         );
 
         assert_eq!(client.get_pair_wasm_hash(), pair_wasm_hash);
