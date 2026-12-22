@@ -2,15 +2,56 @@
 //!
 //! Quorum is a strict majority of the *registered* signer set: `> n / 2`, i.e.
 //! `n / 2 + 1`. For each of `pause`, `unpause`, `freeze_pair`, `unfreeze_pair`,
-//! `propose_upgrade` and `cancel_upgrade` these tests cover: the full set, a
-//! majority, exactly the threshold, one below the threshold, duplicated
-//! signatures, and unregistered addresses used as padding.
+//! `propose_upgrade`, `cancel_upgrade` and `create_proposal` these tests cover:
+//! the full set, a majority, exactly the threshold, one below the threshold,
+//! duplicated signatures, unregistered addresses used as padding, and signer
+//! revocation timing.
 
 #![cfg(test)]
 
-use soroban_sdk::{testutils::Address as _, Address, Bytes, BytesN, Env, Vec};
+use soroban_sdk::{
+    contract, contractimpl, testutils::Address as _, Address, Bytes, BytesN, Env, Symbol, Vec,
+};
 
-use crate::{errors::FactoryError, governance::quorum_threshold, Factory, FactoryClient};
+use crate::{
+    errors::FactoryError,
+    governance::{quorum_threshold, verify_multisig},
+    Factory, FactoryClient,
+};
+
+/// Minimal contract wrapper so revocation-timing cases can invoke
+/// `verify_multisig` with an arbitrary registered set. Calling it directly from
+/// a test would run outside a contract frame, where `require_auth` panics.
+#[contract]
+pub struct MultisigHarness;
+
+#[contractimpl]
+impl MultisigHarness {
+    pub fn verify(
+        env: Env,
+        registered: Vec<Address>,
+        signers: Vec<Address>,
+    ) -> Result<(), FactoryError> {
+        verify_multisig(&env, &registered, &signers)
+    }
+}
+
+/// Calls the harness and normalizes the Soroban client result to the contract
+/// error type (same shape as `call` below).
+fn verify(
+    env: &Env,
+    registered: &Vec<Address>,
+    signers: &Vec<Address>,
+) -> Result<(), FactoryError> {
+    let id = env.register(MultisigHarness, ());
+    let client = MultisigHarnessClient::new(env, &id);
+    let r = client.try_verify(registered, signers).map(|_| ());
+    match r {
+        Ok(()) => Ok(()),
+        Err(Ok(e)) => Err(e),
+        Err(Err(e)) => panic!("verify: host-level failure {e:?}"),
+    }
+}
 
 /// Every governance function that is gated by `verify_multisig`.
 #[derive(Clone, Copy, Debug)]
@@ -21,15 +62,17 @@ enum Gov {
     UnfreezePair,
     ProposeUpgrade,
     CancelUpgrade,
+    CreateProposal,
 }
 
-const ALL: [Gov; 6] = [
+const ALL: [Gov; 7] = [
     Gov::Pause,
     Gov::Unpause,
     Gov::FreezePair,
     Gov::UnfreezePair,
     Gov::ProposeUpgrade,
     Gov::CancelUpgrade,
+    Gov::CreateProposal,
 ];
 
 /// A freshly deployed factory with `n` registered signers.
@@ -45,7 +88,11 @@ fn fresh(n: u32) -> (Env, FactoryClient<'static>, Vec<Address>) {
     }
     let pair_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
     let lp_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
-    client.initialize(&signers, &pair_wasm, &pair_wasm, &lp_wasm, &Address::generate(&env));
+    // `initialize` requires the fee_to_setter to be one of the registered
+    // signers. Use the last signer so the single-signer fast path of
+    // `freeze_pair` is not hit when a test presents only the first signer.
+    let fee_to_setter = signers.get(n - 1).unwrap();
+    client.initialize(&signers, &pair_wasm, &pair_wasm, &lp_wasm, &fee_to_setter);
     (env, client, signers)
 }
 
@@ -70,6 +117,14 @@ fn call(
         Gov::UnfreezePair => c.try_unfreeze_pair(presented, &pair).map(|_| ()),
         Gov::ProposeUpgrade => c.try_propose_upgrade(presented, &hash).map(|_| ()),
         Gov::CancelUpgrade => c.try_cancel_upgrade(presented).map(|_| ()),
+        Gov::CreateProposal => c
+            .try_create_proposal(
+                presented,
+                &Address::generate(env),
+                &Symbol::new(env, "noop"),
+                &Vec::new(env),
+            )
+            .map(|_| ()),
     };
     match r {
         Ok(()) => Ok(()),
@@ -301,6 +356,123 @@ fn test_unregistered_extra_beside_full_quorum_is_rejected() {
     }
 }
 
+// ── Signer revocation timing ────────────────────────────────────────────────
+//
+// The registered signer set is fixed at `initialize` (no rotation entrypoint
+// exists yet), so revocation timing is pinned down directly on
+// `verify_multisig`: every invocation re-checks the *current* registered set,
+// so an approval collected earlier can never be replayed after its signer is
+// removed.
+
+#[test]
+fn test_verify_multisig_empty_registered_set_is_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let empty_registered = Vec::new(&env);
+    let empty_presented = Vec::new(&env);
+
+    assert_eq!(
+        verify(&env, &empty_registered, &empty_presented),
+        Err(FactoryError::InvalidSignerCount)
+    );
+}
+
+/// A signature collected while a signer was registered cannot be replayed after
+/// that signer is removed from the registered set.
+#[test]
+fn test_revoked_signer_signature_already_approved_cannot_be_replayed() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let signers = Vec::from_array(
+        &env,
+        [
+            Address::generate(&env),
+            Address::generate(&env),
+            Address::generate(&env),
+            Address::generate(&env),
+        ],
+    ); // n = 4, quorum = 3
+
+    // Approval collected before the revocation: s0, s1, s2.
+    let approved = first(&signers, 3);
+    assert_eq!(verify(&env, &signers, &approved), Ok(()));
+
+    // s2 is revoked mid-flight: the registered set is now s0, s1, s3
+    // (n = 3, quorum = 2).
+    let active = Vec::from_array(
+        &env,
+        [signers.get(0).unwrap(), signers.get(1).unwrap(), signers.get(3).unwrap()],
+    );
+
+    // The old approval still names the revoked signer: rejected.
+    assert_eq!(verify(&env, &active, &approved), Err(FactoryError::Unauthorized));
+
+    // The remaining set can still act: exact new threshold passes, one below
+    // reverts.
+    assert_eq!(verify(&env, &active, &first(&active, 2)), Ok(()));
+    assert_eq!(
+        verify(&env, &active, &first(&active, 1)),
+        Err(FactoryError::InsufficientSignatures)
+    );
+}
+
+/// Removing one signer from every allowed set size (2..=10) recomputes the
+/// threshold on the reduced set: exact new quorum passes, one below reverts,
+/// and the revoked address is rejected even when it would have been enough
+/// before the removal.
+#[test]
+fn test_threshold_after_signer_removal_matches_reduced_set() {
+    for n in 2..=10u32 {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let mut original = Vec::new(&env);
+        let mut reduced = Vec::new(&env);
+        for i in 0..n {
+            let signer = Address::generate(&env);
+            original.push_back(signer.clone());
+            if i + 1 < n {
+                reduced.push_back(signer);
+            }
+        }
+        let revoked = original.get(n - 1).unwrap();
+
+        // Before removal: the full original quorum is accepted.
+        assert_eq!(
+            verify(&env, &original, &first(&original, quorum_threshold(n))),
+            Ok(()),
+            "n = {n}: original quorum"
+        );
+
+        let reduced_n = n - 1;
+        let new_quorum = quorum_threshold(reduced_n);
+
+        // Exact new threshold passes.
+        assert_eq!(
+            verify(&env, &reduced, &first(&reduced, new_quorum)),
+            Ok(()),
+            "n = {n}: exact quorum {new_quorum} of {reduced_n}"
+        );
+
+        // One below the new threshold reverts.
+        assert_eq!(
+            verify(&env, &reduced, &first(&reduced, new_quorum - 1)),
+            Err(FactoryError::InsufficientSignatures),
+            "n = {n}: {} of {reduced_n}",
+            new_quorum - 1
+        );
+
+        // The revoked signer is Unauthorized, alone or padding a short list.
+        let mut with_revoked = first(&reduced, new_quorum - 1);
+        with_revoked.push_back(revoked);
+        assert_eq!(
+            verify(&env, &reduced, &with_revoked),
+            Err(FactoryError::Unauthorized),
+            "n = {n}: revoked signer cannot be replayed"
+        );
+    }
+}
+
 // ── Side effects and real authorization ─────────────────────────────────────
 
 #[test]
@@ -326,7 +498,8 @@ fn test_quorum_by_count_without_signatures_fails() {
     let signers = Vec::from_array(&env, [Address::generate(&env)]);
     let pair_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
     let lp_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
-    c.initialize(&signers, &pair_wasm, &pair_wasm, &lp_wasm, &Address::generate(&env));
+    let fee_to_setter = signers.get(0).unwrap();
+    c.initialize(&signers, &pair_wasm, &pair_wasm, &lp_wasm, &fee_to_setter);
 
     assert!(c.try_pause(&signers).is_err(), "unsigned quorum must not pause");
     assert!(!c.is_paused());
