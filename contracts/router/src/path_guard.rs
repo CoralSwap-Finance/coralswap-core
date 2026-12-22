@@ -1,136 +1,67 @@
-//! Path Length Guard Against Gas Griefing (Issue #360)
-//!
-//! Central MAX_PATH_LENGTH check for all path-accepting entry points.
+//! Central path validation for all path-accepting entry points.
 
-use soroban_sdk::{Address, Env, Vec};
+use soroban_sdk::{Address, Vec};
 
 use crate::errors::RouterError;
 
-/// Maximum allowed hops in a swap path (gas griefing protection)
-pub const MAX_PATH_LENGTH: usize = 3;
+/// Maximum allowed hops in a swap path.
+pub const MAX_PATH_LENGTH: u32 = 3;
 
-/// Validate swap path length to prevent gas griefing
-///
-/// # Arguments
-/// * `path` - Token path for swap
-///
-/// # Returns
-/// Ok(()) if path is valid, Err if path too long
-///
-/// # Gas Griefing Protection
-/// Each hop invokes multiple cross-contract calls:
-/// - pair.swap() call
-/// - token transfer callbacks
-/// - reserve updates
-/// - oracle updates
-/// - event emissions
-///
-/// With 3 hops, this is ~9-12 cross-contract calls.
-/// Unbounded paths could grief caller with excessive gas consumption.
-pub fn validate_path_length(env: &Env, path: &Vec<Address>) -> Result<(), RouterError> {
-    if path.len() < 2 {
+/// Validate a swap path: non-empty, at least 2 tokens, and within hop cap.
+pub fn validate_path(path: &Vec<Address>) -> Result<u32, RouterError> {
+    if path.is_empty() || path.len() < 2 {
         return Err(RouterError::InvalidPath);
     }
-
-    if path.len() - 1 > MAX_PATH_LENGTH {
+    let hops = path.len() - 1;
+    if hops > MAX_PATH_LENGTH {
         return Err(RouterError::PathTooLong);
     }
-
-    Ok(())
-}
-
-/// Validate path and compute hop count
-///
-/// # Returns
-/// (hop_count, gas_estimate)
-pub fn validate_and_estimate_gas(
-    env: &Env,
-    path: &Vec<Address>,
-) -> Result<(usize, u64), RouterError> {
-    validate_path_length(env, path)?;
-
-    let hop_count = path.len() - 1;
-    
-    // Estimate gas per hop (conservative):
-    // - pair.get_reserves(): ~500 gas
-    // - pair.swap(): ~5000 gas
-    // - token transfers: ~3000 gas each (2x per hop)
-    // - callbacks: ~1000 gas
-    // Total per hop: ~12,500 gas
-    const GAS_PER_HOP: u64 = 12_500;
-    let estimated_gas = GAS_PER_HOP * hop_count as u64;
-
-    Ok((hop_count, estimated_gas))
+    Ok(hops)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{testutils::Address as _, Env};
 
     #[test]
-    fn test_path_length_validation() {
+    fn test_path_validation() {
         let env = Env::default();
 
-        // Valid 2-token path (1 hop)
-        let path = Vec::from_array(&env, [
-            Address::generate(&env),
-            Address::generate(&env),
-        ]);
-        assert!(validate_path_length(&env, &path).is_ok());
+        let path = Vec::from_array(&env, [Address::generate(&env), Address::generate(&env)]);
+        assert_eq!(validate_path(&path).unwrap(), 1);
 
-        // Valid 4-token path (3 hops)
-        let path = Vec::from_array(&env, [
-            Address::generate(&env),
-            Address::generate(&env),
-            Address::generate(&env),
-            Address::generate(&env),
-        ]);
-        assert!(validate_path_length(&env, &path).is_ok());
+        let path = Vec::from_array(
+            &env,
+            [
+                Address::generate(&env),
+                Address::generate(&env),
+                Address::generate(&env),
+                Address::generate(&env),
+            ],
+        );
+        assert_eq!(validate_path(&path).unwrap(), 3);
 
-        // Invalid: 5-token path (4 hops - exceeds MAX_PATH_LENGTH)
-        let path = Vec::from_array(&env, [
-            Address::generate(&env),
-            Address::generate(&env),
-            Address::generate(&env),
-            Address::generate(&env),
-            Address::generate(&env),
-        ]);
-        assert!(validate_path_length(&env, &path).is_err());
+        let too_long = Vec::from_array(
+            &env,
+            [
+                Address::generate(&env),
+                Address::generate(&env),
+                Address::generate(&env),
+                Address::generate(&env),
+                Address::generate(&env),
+            ],
+        );
+        assert_eq!(validate_path(&too_long), Err(RouterError::PathTooLong));
     }
 
     #[test]
-    fn test_gas_estimation() {
+    fn test_empty_or_short_path_rejected() {
         let env = Env::default();
+        let empty: Vec<Address> = Vec::new(&env);
+        assert_eq!(validate_path(&empty), Err(RouterError::InvalidPath));
 
-        let path = Vec::from_array(&env, [
-            Address::generate(&env),
-            Address::generate(&env),
-            Address::generate(&env),
-        ]);
-
-        let (hops, gas) = validate_and_estimate_gas(&env, &path).unwrap();
-        assert_eq!(hops, 2);
-        assert_eq!(gas, 25_000); // 2 hops * 12,500 gas
-    }
-
-    #[test]
-    fn test_worst_case_gas_bounded() {
-        let env = Env::default();
-
-        // Worst case: 3 hops (MAX_PATH_LENGTH)
-        let path = Vec::from_array(&env, [
-            Address::generate(&env),
-            Address::generate(&env),
-            Address::generate(&env),
-            Address::generate(&env),
-        ]);
-
-        let (hops, gas) = validate_and_estimate_gas(&env, &path).unwrap();
-        assert_eq!(hops, 3);
-        assert_eq!(gas, 37_500); // 3 hops * 12,500 gas
-        
-        // Assert gas is bounded (< 50k gas)
-        assert!(gas < 50_000);
+        let one = Vec::from_array(&env, [Address::generate(&env)]);
+        assert_eq!(validate_path(&one), Err(RouterError::InvalidPath));
     }
 }

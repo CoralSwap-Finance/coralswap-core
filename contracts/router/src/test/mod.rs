@@ -119,6 +119,10 @@ impl MockPair {
     pub fn get_effective_fee_bps(_env: Env) -> (u32, bool) {
         (30, false)
     }
+
+    pub fn deposit_lp(_env: Env, from: Address, _amount: i128) {
+        from.require_auth();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -261,6 +265,7 @@ pub trait RouterInterface {
 }
 
 mod add_liquidity_boundary;
+mod auth_matrix;
 mod deadline;
 mod helpers_test;
 mod price_impact;

@@ -1,6 +1,6 @@
 use crate::errors::RouterError;
 use coralswap_shared::{quote_input_amount, quote_output_amount, QuoteError, BPS_DENOMINATOR};
-use soroban_sdk::{contractclient, Address, Env, Vec};
+use soroban_sdk::{contractclient, Address, Env, Map, Vec};
 
 #[contractclient(name = "FactoryClient")]
 #[allow(dead_code)]
@@ -163,11 +163,40 @@ pub fn get_pair_address(
     Ok(pair)
 }
 
+fn pair_cache_key(_env: &Env, token_a: &Address, token_b: &Address) -> (Address, Address) {
+    if token_a < token_b {
+        (token_a.clone(), token_b.clone())
+    } else {
+        (token_b.clone(), token_a.clone())
+    }
+}
+
+pub fn get_pair_address_cached(
+    env: &Env,
+    factory: &Address,
+    token_a: &Address,
+    token_b: &Address,
+    cache: &mut Map<(Address, Address), Address>,
+) -> Result<Address, RouterError> {
+    let key = pair_cache_key(env, token_a, token_b);
+    if let Some(pair) = cache.get(key.clone()) {
+        return Ok(pair);
+    }
+    let pair = get_pair_address(env, factory, token_a, token_b)?;
+    cache.set(key, pair.clone());
+    Ok(pair)
+}
+
+#[derive(Clone)]
+pub struct HopQuote {
+    pub pair: Address,
+    pub reserve_in: i128,
+    pub reserve_out: i128,
+    pub fee_bps: u32,
+}
+
 /// Returns (reserve_in, reserve_out, fee_bps) for a swap of token_in → token_out
 /// via the pair at the given address. Determines direction by sorting tokens.
-///
-/// Issue #350: Uses `get_effective_fee_bps()` instead of `get_current_fee_bps()`
-/// to account for factory overrides, ensuring quotes match actual swap execution.
 pub fn get_pair_reserves_and_fee(
     env: &Env,
     pair: &Address,
@@ -175,8 +204,6 @@ pub fn get_pair_reserves_and_fee(
     token_out: &Address,
 ) -> Result<(i128, i128, u32), RouterError> {
     let pair_client = PairClient::new(env, pair);
-    // A registered address that does not implement the pair interface (or has
-    // no usable reserves) is rejected before quoting.
     let (reserve_a, reserve_b, _) = pair_client
         .try_get_reserves()
         .map_err(|_| RouterError::PairNotFound)?
@@ -184,9 +211,6 @@ pub fn get_pair_reserves_and_fee(
     if reserve_a <= 0 || reserve_b <= 0 || reserve_a.checked_mul(reserve_b).is_none() {
         return Err(RouterError::InsufficientLiquidity);
     }
-    // Override-aware fee, so quotes match what the pair charges on execution.
-    // 0 bps is a valid pool configuration; above the factory's 100 bps cap the
-    // contract is not a CoralSwap pair.
     let (fee_bps, _is_override) = pair_client
         .try_get_effective_fee_bps()
         .map_err(|_| RouterError::PairNotFound)?
@@ -203,120 +227,122 @@ pub fn get_pair_reserves_and_fee(
     }
 }
 
-/// Computes output amounts for every hop along a multi-hop path.
-/// Returns a Vec of length path.len()-1 where amounts[i] is the output of
-/// swapping path[i] → path[i+1].
+pub fn resolve_hop(
+    env: &Env,
+    factory: &Address,
+    token_in: &Address,
+    token_out: &Address,
+    cache: &mut Map<(Address, Address), HopQuote>,
+) -> Result<HopQuote, RouterError> {
+    let key = pair_cache_key(env, token_in, token_out);
+    if let Some(hop) = cache.get(key.clone()) {
+        let (token_0, _) = sort_tokens(token_in, token_out)?;
+        if *token_in == token_0 {
+            return Ok(hop);
+        }
+        return Ok(HopQuote { pair: hop.pair, reserve_in: hop.reserve_out, reserve_out: hop.reserve_in, fee_bps: hop.fee_bps });
+    }
+    let pair = get_pair_address(env, factory, token_in, token_out)?;
+    let (reserve_in, reserve_out, fee_bps) = get_pair_reserves_and_fee(env, &pair, token_in, token_out)?;
+    // Store canonical direction (token0->token1) so reverse lookups can flip.
+    let (token_0, _) = sort_tokens(token_in, token_out)?;
+    let canonical = if *token_in == token_0 {
+        HopQuote { pair: pair.clone(), reserve_in, reserve_out, fee_bps }
+    } else {
+        HopQuote { pair: pair.clone(), reserve_in: reserve_out, reserve_out: reserve_in, fee_bps }
+    };
+    cache.set(key, canonical);
+    Ok(HopQuote { pair, reserve_in, reserve_out, fee_bps })
+}
+
+/// Computes output amounts and resolves hops once for a path.
+pub fn get_path_amounts_out_resolved(
+    env: &Env,
+    factory: &Address,
+    path: &Vec<Address>,
+    amount_in: i128,
+) -> Result<(Vec<i128>, Vec<HopQuote>), RouterError> {
+    let hops = crate::path_guard::validate_path(path)?;
+    let mut amounts = Vec::new(env);
+    let mut resolved: Vec<HopQuote> = Vec::new(env);
+    let mut cache: Map<(Address, Address), HopQuote> = Map::new(env);
+    let mut current_amount = amount_in;
+    for i in 0..hops {
+        let token_in = path.get(i).unwrap();
+        let token_out = path.get(i + 1).unwrap();
+        let hop = resolve_hop(env, factory, &token_in, &token_out, &mut cache)?;
+        current_amount = get_amount_out(env, current_amount, hop.reserve_in, hop.reserve_out, hop.fee_bps)?;
+        amounts.push_back(current_amount);
+        resolved.push_back(hop);
+    }
+    Ok((amounts, resolved))
+}
+
 pub fn get_path_amounts_out(
     env: &Env,
     factory: &Address,
     path: &Vec<Address>,
     amount_in: i128,
 ) -> Result<Vec<i128>, RouterError> {
-    if path.len() < 2 {
-        return Err(RouterError::InvalidPath);
-    }
-    let mut amounts = Vec::new(env);
-    let mut current_amount = amount_in;
-    for i in 0..path.len() - 1 {
-        let pair =
-            get_pair_address(env, factory, &path.get(i).unwrap(), &path.get(i + 1).unwrap())?;
-        let (reserve_in, reserve_out, fee_bps) = get_pair_reserves_and_fee(
-            env,
-            &pair,
-            &path.get(i).unwrap(),
-            &path.get(i + 1).unwrap(),
-        )?;
-        current_amount = get_amount_out(env, current_amount, reserve_in, reserve_out, fee_bps)?;
-        amounts.push_back(current_amount);
-    }
-    Ok(amounts)
+    Ok(get_path_amounts_out_resolved(env, factory, path, amount_in)?.0)
 }
 
 /// Computes minimum required output for each hop to achieve a global minimum output.
-/// Works backwards from the final minimum using the inverse swap formula.
-/// Returns a Vec of length path.len()-1 where min_amounts[i] is the minimum output
-/// required from swapping path[i] → path[i+1] to meet the global min_out.
-///
-/// Example for 2-hop (token_in -> hub -> token_out):
-/// - Hop 2 needs to produce at least amount_out_min
-/// - To achieve that, hop 2 needs a minimum input = get_amount_in(amount_out_min, hop2_reserves)
-/// - That minimum input IS the minimum output required from hop 1
+pub fn get_path_minimums_resolved(
+    env: &Env,
+    path: &Vec<Address>,
+    amount_out_min: i128,
+    hops_resolved: &Vec<HopQuote>,
+) -> Result<Vec<i128>, RouterError> {
+    let hops = crate::path_guard::validate_path(path)?;
+    let mut min_amounts = Vec::new(env);
+    let mut current_min_output = amount_out_min;
+    for i in (0..hops).rev() {
+        let hop = hops_resolved.get(i).unwrap();
+        min_amounts.insert(0, current_min_output);
+        current_min_output = if current_min_output <= 0 {
+            0
+        } else {
+            get_amount_in(env, current_min_output, hop.reserve_in, hop.reserve_out, hop.fee_bps)?
+        };
+    }
+    Ok(min_amounts)
+}
+
 pub fn get_path_minimums(
     env: &Env,
     factory: &Address,
     path: &Vec<Address>,
     amount_out_min: i128,
 ) -> Result<Vec<i128>, RouterError> {
-    if path.len() < 2 {
-        return Err(RouterError::InvalidPath);
+    let hops_n = crate::path_guard::validate_path(path)?;
+    let mut cache: Map<(Address, Address), HopQuote> = Map::new(env);
+    let mut resolved: Vec<HopQuote> = Vec::new(env);
+    for i in 0..hops_n {
+        resolved.push_back(resolve_hop(env, factory, &path.get(i).unwrap(), &path.get(i + 1).unwrap(), &mut cache)?);
     }
-    let hops = path.len() - 1;
-    let mut min_amounts = Vec::new(env);
-    let mut current_min_output = amount_out_min;
-
-    // Walk backwards from final hop to first hop
-    for i in (0..hops).rev() {
-        let pair =
-            get_pair_address(env, factory, &path.get(i).unwrap(), &path.get(i + 1).unwrap())?;
-        let (reserve_in, reserve_out, fee_bps) = get_pair_reserves_and_fee(
-            env,
-            &pair,
-            &path.get(i).unwrap(),
-            &path.get(i + 1).unwrap(),
-        )?;
-        // For the current hop, we need to produce at least current_min_output
-        // This is the minimum output required from this hop
-        min_amounts.insert(0, current_min_output);
-        // Then compute the minimum input needed for this hop to achieve that output
-        // This becomes the minimum output required from the previous hop
-        // A zero minimum (caller opted out of slippage protection) constrains
-        // no earlier hop; get_amount_in rejects a zero output.
-        current_min_output = if current_min_output <= 0 {
-            0
-        } else {
-            get_amount_in(env, current_min_output, reserve_in, reserve_out, fee_bps)?
-        };
-    }
-    Ok(min_amounts)
+    get_path_minimums_resolved(env, path, amount_out_min, &resolved)
 }
 
-/// Price impact of an exact-in swap along `path`, in basis points (issue #345).
-///
-/// Compares `amount_out` (the realized quote) against what `amount_in` would
-/// fetch at every hop's current mid price, net of that hop's fee:
-///
-/// ideal = amount_in * Π (1 - fee_i) * reserve_out_i / reserve_in_i
-/// impact_bps = (ideal - amount_out) * 10_000 / ideal
-///
-/// Fees are excluded so the figure only measures how far the trade moves the
-/// curve; a tiny trade reports ~0 bps whatever the fee tier. Rounding floors
-/// at each step, which can understate impact by at most a fraction of a bp.
-pub fn get_path_price_impact_bps(
-    env: &Env,
-    factory: &Address,
+pub fn get_path_price_impact_bps_resolved(
+    _env: &Env,
     path: &Vec<Address>,
     amount_in: i128,
     amount_out: i128,
+    hops_resolved: &Vec<HopQuote>,
 ) -> Result<u32, RouterError> {
-    if path.len() < 2 {
-        return Err(RouterError::InvalidPath);
-    }
+    let hops = crate::path_guard::validate_path(path)?;
     let mut ideal = amount_in;
-    for i in 0..path.len() - 1 {
-        let pair =
-            get_pair_address(env, factory, &path.get(i).unwrap(), &path.get(i + 1).unwrap())?;
-        let (reserve_in, reserve_out, fee_bps) = get_pair_reserves_and_fee(
-            env,
-            &pair,
-            &path.get(i).unwrap(),
-            &path.get(i + 1).unwrap(),
-        )?;
+    for i in 0..hops {
+        let hop = hops_resolved.get(i).unwrap();
         let net_in = ideal
-            .checked_mul(BPS_DENOMINATOR - fee_bps as i128)
+            .checked_mul(BPS_DENOMINATOR - hop.fee_bps as i128)
             .ok_or(RouterError::InsufficientLiquidity)?
             / BPS_DENOMINATOR;
-        ideal =
-            net_in.checked_mul(reserve_out).ok_or(RouterError::InsufficientLiquidity)? / reserve_in;
+        ideal = net_in
+            .checked_mul(hop.reserve_out)
+            .ok_or(RouterError::InsufficientLiquidity)?
+            / hop.reserve_in;
     }
     if ideal <= 0 || amount_out >= ideal {
         return Ok(0);
@@ -325,5 +351,21 @@ pub fn get_path_price_impact_bps(
         .checked_mul(BPS_DENOMINATOR)
         .ok_or(RouterError::InsufficientLiquidity)?
         / ideal;
-    Ok(impact as u32)
+    Ok(if impact > BPS_DENOMINATOR { BPS_DENOMINATOR as u32 } else { impact as u32 })
+}
+
+pub fn get_path_price_impact_bps(
+    env: &Env,
+    factory: &Address,
+    path: &Vec<Address>,
+    amount_in: i128,
+    amount_out: i128,
+) -> Result<u32, RouterError> {
+    let hops = crate::path_guard::validate_path(path)?;
+    let mut cache: Map<(Address, Address), HopQuote> = Map::new(env);
+    let mut resolved: Vec<HopQuote> = Vec::new(env);
+    for i in 0..hops {
+        resolved.push_back(resolve_hop(env, factory, &path.get(i).unwrap(), &path.get(i + 1).unwrap(), &mut cache)?);
+    }
+    get_path_price_impact_bps_resolved(env, path, amount_in, amount_out, &resolved)
 }

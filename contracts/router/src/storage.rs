@@ -56,6 +56,8 @@ pub fn get_factory(env: &Env) -> Option<Address> {
     env.storage().instance().get(&DataKey::Factory)
 }
 
+pub const MAX_HUBS: u32 = 8;
+
 pub fn set_hubs(env: &Env, hubs: &Vec<Address>) {
     env.storage().instance().set(&DataKey::Hubs, hubs);
 }
