@@ -961,11 +961,28 @@ impl Pair {
         Ok(state.lp_token)
     }
 
-    /// Returns the current dynamic fee in basis points.
+    /// Returns the fee currently charged by the pair in basis points.
+    ///
+    /// A positive factory override takes precedence over the dynamic fee, using
+    /// the same resolution rule as `swap_inner`. If the pair is not initialized
+    /// or the factory lookup fails, the dynamic/default fee is returned.
     pub fn get_current_fee_bps(env: Env) -> u32 {
-        match get_fee_state(&env) {
+        let dynamic_fee_bps = match get_fee_state(&env) {
             Some(fs) => compute_fee_bps(&fs),
             None => 30,
+        };
+
+        let state = match get_pair_state(&env) {
+            Some(state) => state,
+            None => return dynamic_fee_bps,
+        };
+        let contract_address = env.current_contract_address();
+
+        match FactoryClient::new(&env, &state.factory)
+            .try_get_pair_fee_override(&contract_address)
+        {
+            Ok(Ok(Some(override_bps))) if override_bps > 0 => override_bps,
+            _ => dynamic_fee_bps,
         }
     }
 
