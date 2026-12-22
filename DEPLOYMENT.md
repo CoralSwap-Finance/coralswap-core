@@ -71,12 +71,15 @@ Expected outputs:
 
 - `coralswap_factory.wasm`
 - `coralswap_pair.wasm`
+- `coralswap_concentrated_pair.wasm`
 - `coralswap_lp_token.wasm`
 - `coralswap_router.wasm`
 
 ## Verify WASM Hashes
 
-Before deploying, record the WASM hash of each contract. These hashes are used during initialization and for verifying that deployed code matches your build.
+Before deploying, record the WASM hash of each contract. These hashes are used
+as the Factory constructor configuration and for verifying that deployed code
+matches your build.
 
 ```bash
 stellar contract install \
@@ -85,7 +88,7 @@ stellar contract install \
   --network testnet
 ```
 
-This prints the WASM hash (a 64-character hex string). Repeat for each contract. Save these hashes — you will need the `pair` and `lp_token` hashes when initializing the Factory.
+This prints the WASM hash (a 64-character hex string). Repeat for each contract. Save these hashes — you will need the pair, concentrated-pair, and LP-token hashes when deploying the Factory.
 
 ## Deploy to Testnet
 
@@ -103,6 +106,11 @@ LP_TOKEN_HASH=$(stellar contract install \
   --source deployer \
   --network testnet)
 
+CONCENTRATED_PAIR_HASH=$(stellar contract install \
+  --wasm target/wasm32v1-none/release/coralswap_concentrated_pair.wasm \
+  --source deployer \
+  --network testnet)
+
 FACTORY_HASH=$(stellar contract install \
   --wasm target/wasm32v1-none/release/coralswap_factory.wasm \
   --source deployer \
@@ -114,35 +122,35 @@ ROUTER_HASH=$(stellar contract install \
   --network testnet)
 ```
 
-### 2. Deploy the Factory
+### 2. Deploy and initialize the Factory atomically
 
 ```bash
+SIGNER_ADDRESS=$(stellar keys address deployer)
+
 FACTORY_ID=$(stellar contract deploy \
   --wasm-hash $FACTORY_HASH \
   --source deployer \
-  --network testnet)
+  --network testnet \
+  -- \
+  --signers "[\"$SIGNER_ADDRESS\"]" \
+  --pair_wasm_hash $PAIR_HASH \
+  --concentrated_pair_wasm_hash $CONCENTRATED_PAIR_HASH \
+  --lp_token_wasm_hash $LP_TOKEN_HASH \
+  --fee_to_setter "$SIGNER_ADDRESS")
 
 echo "Factory deployed at: $FACTORY_ID"
 ```
 
-### 3. Initialize the Factory
+The factory constructor installs all governance and WASM configuration as part
+of the deployment transaction; there is no follow-up initialization call. The
+`signers` array accepts 1–10 addresses that form the multisig set for governance
+operations (pause, upgrade). The quorum is a strict majority (`n/2 + 1`);
+duplicate or unregistered signers do not count. `fee_to_setter` must be one of
+those signers and must not be the factory contract address. The pair and LP
+token WASM hashes (including the concentrated-pair hash) must not collide with
+the LP-token hash.
 
-```bash
-stellar contract invoke \
-  --id $FACTORY_ID \
-  --source deployer \
-  --network testnet \
-  -- \
-  initialize \
-  --signers '["<SIGNER_ADDRESS_1>"]' \
-  --pair_wasm_hash $PAIR_HASH \
-  --lp_token_wasm_hash $LP_TOKEN_HASH \
-  --fee_to_setter <FEE_SETTER_ADDRESS>
-```
-
-The `signers` array accepts 1–10 addresses that form the multisig set for governance operations (pause, upgrade). The quorum is a strict majority (`n/2 + 1`); duplicate or unregistered signers do not count.
-
-### 4. Deploy and Initialize the Router
+### 3. Deploy and Initialize the Router
 
 ```bash
 ROUTER_ID=$(stellar contract deploy \
@@ -162,7 +170,7 @@ stellar contract invoke \
 
 Hub tokens are used for multi-hop path discovery (e.g., USDC, XLM native).
 
-### 5. Create a Pair
+### 4. Create a Pair
 
 ```bash
 stellar contract invoke \
@@ -234,7 +242,8 @@ stellar keys fund deployer --network testnet
 
 Common causes:
 
-- **Already initialized**: The Factory or Router `initialize` function has a double-init guard. Check if the contract is already initialized before calling.
+- **Factory constructor rejected its arguments**: Ensure the signer count is 1–10, `fee_to_setter` is one of the signers and is not the factory address, and pair / LP-token WASM hashes are distinct.
+- **Router not initialized**: The Router `initialize` function has a double-init guard. Check if the contract is already initialized before calling.
 - **Insufficient gas**: Increase the fee with `--fee <stroops>` (e.g., `--fee 1000000`).
 - **Wrong network**: Verify you're targeting the correct network in your command.
 
@@ -253,4 +262,4 @@ make build
 
 ### Contract invocation returns `NotInitialized`
 
-Ensure you called the `initialize` function on the contract before any other operation. Check the transaction status on a block explorer (e.g., [stellar.expert](https://stellar.expert) for mainnet or [Stellar Laboratory](https://laboratory.stellar.org) for testnet).
+Ensure the factory was deployed successfully with its constructor arguments and the Router was initialized before use. Check the transaction status on a block explorer (e.g., [stellar.expert](https://stellar.expert) for mainnet or [Stellar Laboratory](https://laboratory.stellar.org) for testnet).

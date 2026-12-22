@@ -5,20 +5,12 @@ mod integration_tests {
         contractclient,
         testutils::Address as _,
         token::{StellarAssetClient, TokenClient},
-        Address, Bytes, BytesN, Env, Vec,
+        Address, Bytes, Env, Vec,
     };
     use std::{fs, path::PathBuf, vec::Vec as StdVec};
 
     #[contractclient(name = "FactoryClient")]
     pub trait FactoryInterface {
-        fn initialize(
-            env: Env,
-            signers: Vec<Address>,
-            pair_wasm_hash: BytesN<32>,
-            concentrated_pair_wasm_hash: BytesN<32>,
-            lp_token_wasm_hash: BytesN<32>,
-            fee_to_setter: Address,
-        );
         fn create_pair(env: Env, token_a: Address, token_b: Address) -> Address;
         fn get_pair(env: Env, token_a: Address, token_b: Address) -> Option<Address>;
         fn freeze_pair(env: Env, signers: Vec<Address>, pair: Address);
@@ -140,10 +132,6 @@ mod integration_tests {
         let (token_a, token_b) =
             if token_a < token_b { (token_a, token_b) } else { (token_b, token_a) };
 
-        let factory = env.register_contract_wasm(
-            None,
-            Bytes::from_slice(&env, &load_wasm("coralswap_factory.wasm")),
-        );
         let pair_wasm_hash = env
             .deployer()
             .upload_contract_wasm(Bytes::from_slice(&env, &load_wasm("coralswap_pair.wasm")));
@@ -151,18 +139,22 @@ mod integration_tests {
             .deployer()
             .upload_contract_wasm(Bytes::from_slice(&env, &load_wasm("coralswap_lp_token.wasm")));
 
-        let factory_client = FactoryClient::new(&env, &factory);
         let signers = Vec::from_array(
             &env,
-            [Address::generate(&env), Address::generate(&env), Address::generate(&env)],
+            [fee_to_setter.clone(), Address::generate(&env), Address::generate(&env)],
         );
-        factory_client.initialize(
-            &signers,
-            &pair_wasm_hash,
-            &pair_wasm_hash,
-            &lp_token_wasm_hash,
-            &fee_to_setter,
+        let factory_wasm = load_wasm("coralswap_factory.wasm");
+        let factory = env.register(
+            factory_wasm.as_slice(),
+            (
+                signers,
+                pair_wasm_hash.clone(),
+                pair_wasm_hash,
+                lp_token_wasm_hash,
+                fee_to_setter,
+            ),
         );
+        let factory_client = FactoryClient::new(&env, &factory);
         let pair_address = factory_client.create_pair(&token_a, &token_b);
         let pair_client = PairClient::new(&env, &pair_address);
 
@@ -245,10 +237,9 @@ mod integration_tests {
         let (token_a, token_b) =
             if token_a < token_b { (token_a, token_b) } else { (token_b, token_a) };
 
-        let factory_wasm = load_wasm("coralswap_factory.wasm");
-        let factory = env.register_contract_wasm(None, Bytes::from_slice(&env, &factory_wasm));
         let router_wasm = load_wasm("coralswap_router.wasm");
         let router = env.register_contract_wasm(None, Bytes::from_slice(&env, &router_wasm));
+        let factory_wasm = load_wasm("coralswap_factory.wasm");
 
         let pair_wasm_hash = env
             .deployer()
@@ -257,18 +248,21 @@ mod integration_tests {
             .deployer()
             .upload_contract_wasm(Bytes::from_slice(&env, &load_wasm("coralswap_lp_token.wasm")));
 
-        let factory_client = FactoryClient::new(&env, &factory);
         let signers = Vec::from_array(
             &env,
-            [Address::generate(&env), Address::generate(&env), Address::generate(&env)],
+            [fee_to_setter.clone(), Address::generate(&env), Address::generate(&env)],
         );
-        factory_client.initialize(
-            &signers,
-            &pair_wasm_hash,
-            &pair_wasm_hash,
-            &lp_token_wasm_hash,
-            &fee_to_setter,
+        let factory = env.register(
+            factory_wasm.as_slice(),
+            (
+                signers,
+                pair_wasm_hash.clone(),
+                pair_wasm_hash,
+                lp_token_wasm_hash,
+                fee_to_setter,
+            ),
         );
+        let factory_client = FactoryClient::new(&env, &factory);
 
         let pair_address = factory_client.create_pair(&token_a, &token_b);
         assert_eq!(factory_client.get_pair(&token_a, &token_b), Some(pair_address.clone()));
@@ -364,10 +358,9 @@ mod integration_tests {
         let user = Address::generate(&env);
         let fee_to_setter = Address::generate(&env);
 
-        let factory_wasm = load_wasm("coralswap_factory.wasm");
-        let factory = env.register_contract_wasm(None, Bytes::from_slice(&env, &factory_wasm));
         let router_wasm = load_wasm("coralswap_router.wasm");
         let router = env.register_contract_wasm(None, Bytes::from_slice(&env, &router_wasm));
+        let factory_wasm = load_wasm("coralswap_factory.wasm");
 
         let pair_wasm_hash = env
             .deployer()
@@ -376,18 +369,21 @@ mod integration_tests {
             .deployer()
             .upload_contract_wasm(Bytes::from_slice(&env, &load_wasm("coralswap_lp_token.wasm")));
 
-        let factory_client = FactoryClient::new(&env, &factory);
         let signers = Vec::from_array(
             &env,
-            [Address::generate(&env), Address::generate(&env), Address::generate(&env)],
+            [fee_to_setter.clone(), Address::generate(&env), Address::generate(&env)],
         );
-        factory_client.initialize(
-            &signers,
-            &pair_wasm_hash,
-            &pair_wasm_hash,
-            &lp_token_wasm_hash,
-            &fee_to_setter,
+        let factory = env.register(
+            factory_wasm.as_slice(),
+            (
+                signers,
+                pair_wasm_hash.clone(),
+                pair_wasm_hash,
+                lp_token_wasm_hash,
+                fee_to_setter,
+            ),
         );
+        let factory_client = FactoryClient::new(&env, &factory);
 
         let router_client = RouterClient::new(&env, &router);
         router_client.initialize(&factory, &Vec::new(&env));

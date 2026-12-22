@@ -41,19 +41,20 @@ fn setup() -> (Env, FactoryClient<'static>, Vec<Address>) {
     let env = Env::default();
     env.mock_all_auths();
 
-    let factory_id = env.register(Factory, ());
-    let client = FactoryClient::new(&env, &factory_id);
-
     let s1 = Address::generate(&env);
     let s2 = Address::generate(&env);
     let s3 = Address::generate(&env);
-    let signers = Vec::from_array(&env, [s1, s2, s3]);
+    let signers = Vec::from_array(&env, [s1.clone(), s2, s3]);
 
     let pair_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
     let lp_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
-    let fee_setter = Address::generate(&env);
+    let fee_setter = s1.clone();
 
-    client.initialize(&signers, &pair_wasm, &pair_wasm, &lp_wasm, &fee_setter);
+    let factory_id = env.register(
+        Factory,
+        (signers.clone(), pair_wasm.clone(), pair_wasm, lp_wasm, fee_setter),
+    );
+    let client = FactoryClient::new(&env, &factory_id);
     (env, client, signers)
 }
 
@@ -262,25 +263,49 @@ fn test_multiple_proposals_are_independent() {
 }
 
 #[test]
-fn test_queue_fails_on_factory_not_initialized() {
+fn test_queue_fails_for_missing_proposal() {
     let env = Env::default();
     env.mock_all_auths();
-    let factory_id = env.register(Factory, ());
+    let signers = Vec::from_array(&env, [Address::generate(&env)]);
+    let pair_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
+    let lp_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
+    let factory_id = env.register(
+        Factory,
+        (
+            signers.clone(),
+            pair_wasm.clone(),
+            pair_wasm,
+            lp_wasm,
+            signers.get(0).unwrap(),
+        ),
+    );
     let client = FactoryClient::new(&env, &factory_id);
 
     let err = client.try_queue_proposal(&0u32).unwrap_err().unwrap();
-    assert_eq!(err, FactoryError::NotInitialized);
+    assert_eq!(err, FactoryError::ProposalNotFound);
 }
 
 #[test]
-fn test_execute_fails_on_factory_not_initialized() {
+fn test_execute_fails_for_missing_proposal() {
     let env = Env::default();
     env.mock_all_auths();
-    let factory_id = env.register(Factory, ());
+    let signers = Vec::from_array(&env, [Address::generate(&env)]);
+    let pair_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
+    let lp_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
+    let factory_id = env.register(
+        Factory,
+        (
+            signers.clone(),
+            pair_wasm.clone(),
+            pair_wasm,
+            lp_wasm,
+            signers.get(0).unwrap(),
+        ),
+    );
     let client = FactoryClient::new(&env, &factory_id);
 
     let err = client.try_execute_proposal(&0u32).unwrap_err().unwrap();
-    assert_eq!(err, FactoryError::NotInitialized);
+    assert_eq!(err, FactoryError::ProposalNotFound);
 }
 
 #[test]

@@ -75,27 +75,28 @@ fn ensure_fee_to_setter_is_registered(
 
 #[contractimpl]
 impl Factory {
-    pub fn initialize(
+    pub fn __constructor(
         env: Env,
         signers: Vec<Address>,
         pair_wasm_hash: BytesN<32>,
         concentrated_pair_wasm_hash: BytesN<32>,
         lp_token_wasm_hash: BytesN<32>,
         fee_to_setter: Address,
-    ) -> Result<(), FactoryError> {
-        // Double-init guard
-        if storage::has_factory_storage(&env) {
-            return Err(FactoryError::AlreadyInitialized);
-        }
-
+    ) {
         // Validate signers: must have between 1 and 10 (inclusive)
         let signer_count = signers.len();
         if !(1..=10).contains(&signer_count) {
-            return Err(FactoryError::InvalidSignerCount);
+            env.panic_with_error(FactoryError::InvalidSignerCount);
         }
 
-        if !signers.contains(&fee_to_setter) {
-            return Err(FactoryError::Unauthorized);
+        if pair_wasm_hash == lp_token_wasm_hash
+            || concentrated_pair_wasm_hash == lp_token_wasm_hash
+        {
+            env.panic_with_error(FactoryError::InvalidWasmHash);
+        }
+
+        if fee_to_setter == env.current_contract_address() || !signers.contains(&fee_to_setter) {
+            env.panic_with_error(FactoryError::Unauthorized);
         }
 
         let factory_storage = FactoryStorage {
@@ -115,8 +116,19 @@ impl Factory {
 
         // Extend instance TTL to keep contract alive
         storage::extend_instance_ttl(&env);
+    }
 
-        Ok(())
+    /// Initialization is constructor-only. Keep the old selector disabled so
+    /// callers cannot mutate a deployed factory through a second transaction.
+    pub fn initialize(
+        _env: Env,
+        _signers: Vec<Address>,
+        _pair_wasm_hash: BytesN<32>,
+        _concentrated_pair_wasm_hash: BytesN<32>,
+        _lp_token_wasm_hash: BytesN<32>,
+        _fee_to_setter: Address,
+    ) -> Result<(), FactoryError> {
+        Err(FactoryError::AlreadyInitialized)
     }
 
     pub fn create_pair(

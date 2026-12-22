@@ -120,10 +120,6 @@ pub fn set_pair(env: &Env, token_a: Address, token_b: Address, pair: Address) {
     env.storage().instance().set(&key, &pair);
 }
 
-pub fn has_factory_storage(env: &Env) -> bool {
-    env.storage().instance().has(&DataKey::Factory)
-}
-
 // ---------------------------------------------------------------------------
 // Per-pair fee override (issue #132)
 // ---------------------------------------------------------------------------
