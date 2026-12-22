@@ -6,6 +6,7 @@ extern crate std;
 mod errors;
 mod events;
 mod helpers;
+mod path_guard;
 mod storage;
 
 #[cfg(test)]
@@ -18,11 +19,11 @@ use errors::RouterError;
 use events::RouterEvents;
 use helpers::{
     compute_optimal_amounts, get_amount_in, get_amount_out, get_pair_address,
-    get_pair_reserves_and_fee, get_path_amounts_out, get_path_minimums, get_path_price_impact_bps,
-    sort_tokens, FactoryClient, PairClient,
+    get_path_amounts_out_resolved, get_path_minimums_resolved, get_path_price_impact_bps_resolved,
+    resolve_hop, sort_tokens, FactoryClient, HopQuote, PairClient,
 };
 use soroban_sdk::{
-    contract, contractimpl, token::TokenClient, xdr::ToXdr, Address, Bytes, BytesN, Env, Vec,
+    contract, contractimpl, token::TokenClient, xdr::ToXdr, Address, Bytes, BytesN, Env, Map, Vec,
 };
 use storage::{
     clear_commit, get_commit, get_commit_config, get_commit_count, get_factory, get_hubs,
@@ -95,16 +96,35 @@ pub struct Router;
 
 #[contractimpl]
 impl Router {
-    pub fn initialize(env: Env, factory: Address, hubs: Vec<Address>) {
+    fn validate_hubs(hubs: &Vec<Address>) -> Result<(), RouterError> {
+        if hubs.len() > storage::MAX_HUBS {
+            return Err(RouterError::TooManyHubs);
+        }
+        for i in 0..hubs.len() {
+            let a = hubs.get(i).unwrap();
+            for j in (i + 1)..hubs.len() {
+                if a == hubs.get(j).unwrap() {
+                    return Err(RouterError::InvalidPath);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn initialize(env: Env, factory: Address, hubs: Vec<Address>) -> Result<(), RouterError> {
+        Self::validate_hubs(&hubs)?;
         set_factory(&env, &factory);
         set_hubs(&env, &hubs);
         env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        Ok(())
     }
 
     /// Stores the hub token addresses used for multi-hop path discovery.
-    pub fn set_hubs(env: Env, hubs: Vec<Address>) {
+    pub fn set_hubs(env: Env, hubs: Vec<Address>) -> Result<(), RouterError> {
+        Self::validate_hubs(&hubs)?;
         set_hubs(&env, &hubs);
         env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        Ok(())
     }
 
     /// Drains the router's entire balance of `token` to `recipient`, recovering
@@ -136,8 +156,6 @@ impl Router {
     }
 
     /// Finds the best multi-hop route for swapping token_in → token_out.
-    /// Evaluates 1-hop (direct), 2-hop (via each hub), and 3-hop (via each
-    /// ordered hub pair) paths, selecting the one with highest expected output.
     pub fn get_best_path(
         env: Env,
         token_in: Address,
@@ -153,56 +171,46 @@ impl Router {
 
         let factory = get_factory(&env).ok_or(RouterError::PairNotFound)?;
         let hubs = get_hubs(&env);
+        let mut cache: Map<(Address, Address), HopQuote> = Map::new(&env);
 
-        // Track best across all candidate paths.
         let mut best_path: Vec<Address> = Vec::new(&env);
         let mut best_out: i128 = -1;
 
-        // 1) Direct pair (1 hop)
-        if let Ok(pair) = get_pair_address(&env, &factory, &token_in, &token_out) {
-            if let Ok((r_in, r_out, fee)) =
-                get_pair_reserves_and_fee(&env, &pair, &token_in, &token_out)
-            {
-                if let Ok(out) = get_amount_out(&env, amount_in, r_in, r_out, fee) {
-                    let mut path = Vec::new(&env);
-                    path.push_back(token_in.clone());
-                    path.push_back(token_out.clone());
-                    best_path = path;
-                    best_out = out;
-                }
+        let mut consider = |path: &Vec<Address>| {
+            let mut amount = amount_in;
+            for i in 0..(path.len() - 1) {
+                let hop = match resolve_hop(&env, &factory, &path.get(i).unwrap(), &path.get(i + 1).unwrap(), &mut cache) {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                amount = match get_amount_out(&env, amount, hop.reserve_in, hop.reserve_out, hop.fee_bps) {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
             }
-        }
+            if amount > best_out {
+                best_out = amount;
+                best_path = path.clone();
+            }
+        };
 
-        // 2) 2-hop routes: token_in → hub → token_out
+        let mut direct = Vec::new(&env);
+        direct.push_back(token_in.clone());
+        direct.push_back(token_out.clone());
+        consider(&direct);
+
         for i in 0..hubs.len() {
             let hub = hubs.get(i).unwrap();
             if hub == token_in || hub == token_out {
                 continue;
             }
-            let pair_1 = get_pair_address(&env, &factory, &token_in, &hub);
-            let pair_2 = get_pair_address(&env, &factory, &hub, &token_out);
-            if let (Ok(p1), Ok(p2)) = (pair_1, pair_2) {
-                if let (Ok((r1_in, r1_out, f1)), Ok((r2_in, r2_out, f2))) = (
-                    get_pair_reserves_and_fee(&env, &p1, &token_in, &hub),
-                    get_pair_reserves_and_fee(&env, &p2, &hub, &token_out),
-                ) {
-                    if let Ok(mid) = get_amount_out(&env, amount_in, r1_in, r1_out, f1) {
-                        if let Ok(out) = get_amount_out(&env, mid, r2_in, r2_out, f2) {
-                            if out > best_out {
-                                let mut path = Vec::new(&env);
-                                path.push_back(token_in.clone());
-                                path.push_back(hub.clone());
-                                path.push_back(token_out.clone());
-                                best_path = path;
-                                best_out = out;
-                            }
-                        }
-                    }
-                }
-            }
+            let mut path = Vec::new(&env);
+            path.push_back(token_in.clone());
+            path.push_back(hub);
+            path.push_back(token_out.clone());
+            consider(&path);
         }
 
-        // 3) 3-hop routes: token_in → hub_i → hub_j → token_out
         for i in 0..hubs.len() {
             for j in 0..hubs.len() {
                 if i == j {
@@ -210,43 +218,15 @@ impl Router {
                 }
                 let hub_i = hubs.get(i).unwrap();
                 let hub_j = hubs.get(j).unwrap();
-                if hub_i == token_in
-                    || hub_i == token_out
-                    || hub_j == token_in
-                    || hub_j == token_out
-                {
+                if hub_i == token_in || hub_i == token_out || hub_j == token_in || hub_j == token_out {
                     continue;
                 }
-                let p1 = get_pair_address(&env, &factory, &token_in, &hub_i);
-                let p2 = get_pair_address(&env, &factory, &hub_i, &hub_j);
-                let p3 = get_pair_address(&env, &factory, &hub_j, &token_out);
-                if let (Ok(p1), Ok(p2), Ok(p3)) = (p1, p2, p3) {
-                    if let (
-                        Ok((r1_in, r1_out, f1)),
-                        Ok((r2_in, r2_out, f2)),
-                        Ok((r3_in, r3_out, f3)),
-                    ) = (
-                        get_pair_reserves_and_fee(&env, &p1, &token_in, &hub_i),
-                        get_pair_reserves_and_fee(&env, &p2, &hub_i, &hub_j),
-                        get_pair_reserves_and_fee(&env, &p3, &hub_j, &token_out),
-                    ) {
-                        if let Ok(mid1) = get_amount_out(&env, amount_in, r1_in, r1_out, f1) {
-                            if let Ok(mid2) = get_amount_out(&env, mid1, r2_in, r2_out, f2) {
-                                if let Ok(out) = get_amount_out(&env, mid2, r3_in, r3_out, f3) {
-                                    if out > best_out {
-                                        let mut path = Vec::new(&env);
-                                        path.push_back(token_in.clone());
-                                        path.push_back(hub_i.clone());
-                                        path.push_back(hub_j.clone());
-                                        path.push_back(token_out.clone());
-                                        best_path = path;
-                                        best_out = out;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                let mut path = Vec::new(&env);
+                path.push_back(token_in.clone());
+                path.push_back(hub_i);
+                path.push_back(hub_j);
+                path.push_back(token_out.clone());
+                consider(&path);
             }
         }
 
@@ -296,24 +276,18 @@ impl Router {
                 return Err(RouterError::InvalidPriceImpactCap);
             }
         }
-        let hops = path.len() - 1;
-        if !(1..=3).contains(&hops) {
-            return Err(RouterError::InvalidPath);
-        }
+        let hops = path_guard::validate_path(&path)?;
 
         let factory = get_factory(&env).ok_or(RouterError::PairNotFound)?;
-        let amounts = get_path_amounts_out(&env, &factory, &path, amount_in)?;
+        let (amounts, resolved) = get_path_amounts_out_resolved(&env, &factory, &path, amount_in)?;
         let final_out = amounts.get(amounts.len() - 1).unwrap();
 
         if final_out < amount_out_min {
             return Err(RouterError::InsufficientOutputAmount);
         }
 
-        // End-to-end slippage protection: check each hop meets its derived minimum.
-        // This prevents intermediate value loss where a middle hop experiences extreme
-        // slippage but the final hop could still meet the global minimum.
-        // See: https://github.com/CoralSwap-Finance/coralswap-core/issues/[issue-number]
-        let min_amounts = get_path_minimums(&env, &factory, &path, amount_out_min)?;
+        // End-to-end slippage protection.
+        let min_amounts = get_path_minimums_resolved(&env, &path, amount_out_min, &resolved)?;
         for i in 0..hops {
             let actual_amount = amounts.get(i).unwrap();
             let min_amount = min_amounts.get(i).unwrap();
@@ -322,9 +296,8 @@ impl Router {
             }
         }
 
-        // Price-impact cap (issue #345), enforced before anything is forwarded.
         if let Some(cap) = max_price_impact_bps {
-            let impact = get_path_price_impact_bps(&env, &factory, &path, amount_in, final_out)?;
+            let impact = get_path_price_impact_bps_resolved(&env, &path, amount_in, final_out, &resolved)?;
             if impact > cap {
                 return Err(RouterError::PriceImpactTooHigh);
             }
@@ -335,40 +308,31 @@ impl Router {
 
         // Transfer user input to the first pair
         let token_in = path.get(0).unwrap();
-        let first_pair = get_pair_address(&env, &factory, &token_in, &path.get(1).unwrap())?;
+        let first_pair = resolved.get(0).unwrap().pair;
         TokenClient::new(&env, &token_in).transfer(&to, &first_pair, &amount_in);
 
         // Execute each hop in sequence
         for i in 0..hops {
             let token_from = path.get(i).unwrap();
             let token_to = path.get(i + 1).unwrap();
-            let pair = get_pair_address(&env, &factory, &token_from, &token_to)?;
+            let pair = resolved.get(i).unwrap().pair;
             let amount_out_hop = amounts.get(i).unwrap();
-            let dest = if i + 1 == hops { &to } else { &router };
+            let dest = if i + 1 == hops { to.clone() } else { resolved.get(i + 1).unwrap().pair };
 
             let (token_0, _) = sort_tokens(&token_from, &token_to)?;
             let pair_client = PairClient::new(&env, &pair);
             if token_from == token_0 {
-                pair_client.swap(&0, &amount_out_hop, dest);
+                pair_client.swap(&0, &amount_out_hop, &dest);
             } else {
-                pair_client.swap(&amount_out_hop, &0, dest);
-            }
-
-            // Forward the intermediate output to the next pair
-            if i + 1 < hops {
-                let next_pair =
-                    get_pair_address(&env, &factory, &token_to, &path.get(i + 2).unwrap())?;
-                TokenClient::new(&env, &token_to).transfer(&router, &next_pair, &amount_out_hop);
+                pair_client.swap(&amount_out_hop, &0, &dest);
             }
         }
 
-        // Sweep forward dust back to the recipient (issue #352). Exact-in
-        // rounding and previously reverted paths can strand a few stroops of
-        // the input token on the router; drain whatever remains so no balance
-        // is ever stuck on the router after a swap.
-        let dust = TokenClient::new(&env, &token_in).balance(&router);
+        // Sweep forward dust back to the recipient (issue #352).
+        let _ = router;
+        let dust = TokenClient::new(&env, &token_in).balance(&env.current_contract_address());
         if dust > 0 {
-            TokenClient::new(&env, &token_in).transfer(&router, &to, &dust);
+            TokenClient::new(&env, &token_in).transfer(&env.current_contract_address(), &to, &dust);
         }
 
         Ok(final_out)
@@ -419,66 +383,46 @@ impl Router {
         if amount_out <= 0 {
             return Err(RouterError::ZeroAmount);
         }
-        let hops = path.len() - 1;
-        if !(1..=3).contains(&hops) {
-            return Err(RouterError::InvalidPath);
-        }
+        let hops = path_guard::validate_path(&path)?;
 
         let factory = get_factory(&env).ok_or(RouterError::PairNotFound)?;
+        let mut resolved: Vec<HopQuote> = Vec::new(&env);
+        let mut cache: Map<(Address, Address), HopQuote> = Map::new(&env);
+        for i in 0..hops {
+            resolved.push_back(resolve_hop(&env, &factory, &path.get(i).unwrap(), &path.get(i + 1).unwrap(), &mut cache)?);
+        }
 
         // Walk backwards: compute required input for each hop from final output
-        let mut required = Vec::new(&env);
+        let mut required_in: Vec<i128> = Vec::new(&env);
         let mut current = amount_out;
         for i in (0..hops).rev() {
-            let pair =
-                get_pair_address(&env, &factory, &path.get(i).unwrap(), &path.get(i + 1).unwrap())?;
-            let (reserve_in, reserve_out, fee_bps) = get_pair_reserves_and_fee(
-                &env,
-                &pair,
-                &path.get(i).unwrap(),
-                &path.get(i + 1).unwrap(),
-            )?;
-            current = get_amount_in(&env, current, reserve_in, reserve_out, fee_bps)?;
-            required.insert(0, current);
+            let hop = resolved.get(i).unwrap();
+            current = get_amount_in(&env, current, hop.reserve_in, hop.reserve_out, hop.fee_bps)?;
+            required_in.insert(0, current);
         }
         let amount_in_needed = current;
-
         if amount_in_needed > amount_in_max {
             return Err(RouterError::ExcessiveInputAmount);
         }
 
         to.require_auth();
-        let router = env.current_contract_address();
 
-        // Transfer user input to the first pair
         let token_in = path.get(0).unwrap();
-        let first_pair = get_pair_address(&env, &factory, &token_in, &path.get(1).unwrap())?;
+        let first_pair = resolved.get(0).unwrap().pair;
         TokenClient::new(&env, &token_in).transfer(&to, &first_pair, &amount_in_needed);
 
-        // Execute each hop forward
         for i in 0..hops {
             let token_from = path.get(i).unwrap();
             let token_to = path.get(i + 1).unwrap();
-            let pair = get_pair_address(&env, &factory, &token_from, &token_to)?;
-            let _amount_in_this = required.get(i).unwrap();
-            let dest = if i + 1 == hops { &to } else { &router };
-
+            let pair = resolved.get(i).unwrap().pair;
+            let dest = if i + 1 == hops { to.clone() } else { resolved.get(i + 1).unwrap().pair };
+            let out_expected = if i + 1 < hops { required_in.get(i + 1).unwrap() } else { amount_out };
             let (token_0, _) = sort_tokens(&token_from, &token_to)?;
             let pair_client = PairClient::new(&env, &pair);
-
-            let out_expected = if i + 1 < hops { required.get(i + 1).unwrap() } else { amount_out };
-
             if token_from == token_0 {
-                pair_client.swap(&0, &out_expected, dest);
+                pair_client.swap(&0, &out_expected, &dest);
             } else {
-                pair_client.swap(&out_expected, &0, dest);
-            }
-
-            // Forward intermediate output to the next pair
-            if i + 1 < hops {
-                let next_pair =
-                    get_pair_address(&env, &factory, &token_to, &path.get(i + 2).unwrap())?;
-                TokenClient::new(&env, &token_to).transfer(&router, &next_pair, &out_expected);
+                pair_client.swap(&out_expected, &0, &dest);
             }
         }
 

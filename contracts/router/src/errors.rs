@@ -32,4 +32,8 @@ pub enum RouterError {
     PriceImpactTooHigh = 319,
     /// Price-impact cap above 10_000 bps (100%) (issue #345).
     InvalidPriceImpactCap = 320,
+    /// Swap path exceeds the maximum supported hop count.
+    PathTooLong = 321,
+    /// Hub list exceeds the configured maximum.
+    TooManyHubs = 322,
 }

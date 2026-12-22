@@ -88,21 +88,48 @@ mod integration_tests {
             .parent()
             .expect("tests crate must be inside the workspace")
             .join("target");
-        let candidates = [
-            base.join("wasm32-unknown-unknown/release").join(file_name),
-            base.join("wasm32v1-none/release").join(file_name),
-        ];
+        let path = base.join("wasm32v1-none/release").join(file_name);
+        let meta = fs::metadata(&path).unwrap_or_else(|e| {
+            panic!(
+                "missing WASM artifact {} at {}: {}. Build test artifacts first (make build / cargo build --target wasm32v1-none --release).",
+                file_name,
+                path.display(),
+                e
+            )
+        });
+        let wasm_mtime = meta.modified().expect("wasm mtime");
 
-        for path in candidates {
-            if let Ok(bytes) = fs::read(&path) {
-                return bytes;
+        // Staleness guard: fail when any contract source is newer than the artifact.
+        let contracts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .join("contracts");
+        let mut stack = vec![contracts_dir];
+        while let Some(dir) = stack.pop() {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                        if let Ok(src_meta) = fs::metadata(&p) {
+                            if let Ok(src_mtime) = src_meta.modified() {
+                                if src_mtime > wasm_mtime {
+                                    panic!(
+                                        "stale WASM artifact {}: {} is newer than {}. Rebuild WASM artifacts before running integration tests.",
+                                        file_name,
+                                        p.display(),
+                                        path.display()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        panic!(
-            "failed to read test wasm artifact {}; checked wasm32-unknown-unknown and wasm32v1-none release targets",
-            file_name
-        );
+        fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {}", path.display(), e))
     }
 
     fn compute_amount_out(

@@ -1,0 +1,37 @@
+name: Router Harness Nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  router-harness:
+    name: Router Stateful Harness (nightly)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.1
+          targets: wasm32v1-none
+      - uses: Swatinem/rust-cache@v2
+      - name: Build WASM artifacts
+        run: cargo build --locked --workspace --exclude coralswap-fuzz --exclude coralswap-integration-tests --release --target wasm32v1-none
+      - name: Run router stateful harness (high case count)
+        env:
+          ROUTER_HARNESS_CASES: "80"
+          PROPTEST_CASES: "10000"
+        run: |
+          cargo test -p coralswap-integration-tests --test router_harness -- --nocapture
+          cargo test -p coralswap-fuzz --features fuzz
+      - name: Upload harness seeds
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: router-harness-seeds
+          path: tests/router_harness_seeds.txt

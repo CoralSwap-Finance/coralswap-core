@@ -31,7 +31,9 @@ jobs:
       - name: Test
         run: cargo test
       - name: Fuzz tests
-        run: cargo test -p coralswap-fuzz --features fuzz
+        run: PROPTEST_CASES=256 cargo test -p coralswap-fuzz --features fuzz
+      - name: Router stateful harness (smoke)
+        run: ROUTER_HARNESS_CASES=8 cargo test -p coralswap-integration-tests --test router_harness -- --nocapture
 
   script-tests:
     name: Script tests
