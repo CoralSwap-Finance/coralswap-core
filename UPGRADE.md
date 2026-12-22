@@ -23,10 +23,9 @@ CoralSwap implements a **timelocked multisig upgrade** process on the Factory co
 ```
 propose_upgrade() ──→ 72-hour timelock ──→ execute_upgrade()
        │                                          │
-  multisig gate                              anyone can call
-  (> n/2 signers)                       (after timelock expires)
+  active-set quorum                         active-set quorum
        │
- cancel_upgrade() ←── multisig gate
+ cancel_upgrade() ←── active-set quorum
 ```
 
 ### Timelock Parameters
@@ -37,6 +36,12 @@ propose_upgrade() ──→ 72-hour timelock ──→ execute_upgrade()
 | Delay in ledgers | ~51,840 (assuming 5-second ledger close) |
 | Multisig threshold | strict majority: `n / 2 + 1` (i.e. `> n / 2`) where `n` = number of registered signers, counting distinct registered signers only |
 | Max signers | 10 |
+
+### Signer Rotation
+
+The factory can replace its signer set through `rotate_signers(signers, new_set)`. The current signer set must approve the operation with a strict majority; the replacement set must contain 1–10 distinct addresses. Duplicate signers are rejected during initialization and rotation. Rotation is immediate and is not protected by the upgrade timelock. If the current `fee_to_setter` is removed, the first address in the replacement set automatically becomes the new fee setter and the existing `setter` event is emitted.
+
+A pending upgrade does not snapshot the signer set at proposal time. Its execution requires a quorum of the signer set active when `execute_upgrade` is called. Rotating signers while an upgrade is pending therefore changes which signers can authorize execution; the pending upgrade itself remains in place.
 
 ## Step-by-Step Upgrade Process
 
@@ -109,7 +114,7 @@ Use a block explorer to track ledger progression and estimate when the timelock 
 
 ### 5. Execute the Upgrade
 
-After the timelock has elapsed, anyone can trigger execution:
+After the timelock has elapsed, a strict majority of the signer set active at execution time must authorize execution:
 
 ```bash
 stellar contract invoke \
@@ -117,15 +122,17 @@ stellar contract invoke \
   --source deployer \
   --network mainnet \
   -- \
-  execute_upgrade
+  execute_upgrade \
+  --signers '["<CURRENT_SIGNER_1>", "<CURRENT_SIGNER_2>"]'
 ```
 
 This will:
-1. Verify the timelock has expired (reverts with `UpgradeTimelockNotExpired` if too early)
-2. Call `env.deployer().update_current_contract_wasm(new_wasm_hash)`
-3. Clear the pending proposal
-4. Increment `protocol_version` in Factory storage
-5. Emit an `UpgradeExecuted` event
+1. Verify the supplied signers meet the active set's quorum and authorize the call
+2. Verify the timelock has expired (reverts with `UpgradeTimelockNotExpired` if too early)
+3. Call `env.deployer().update_current_contract_wasm(new_wasm_hash)`
+4. Clear the pending proposal
+5. Increment `protocol_version` in Factory storage
+6. Emit an `UpgradeExecuted` event
 
 ### 6. Verify the Upgrade
 

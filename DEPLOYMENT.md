@@ -140,7 +140,24 @@ stellar contract invoke \
   --fee_to_setter <FEE_SETTER_ADDRESS>
 ```
 
-The `signers` array accepts 1–10 addresses that form the multisig set for governance operations (pause, upgrade). The quorum is a strict majority (`n/2 + 1`); duplicate or unregistered signers do not count.
+The `signers` array accepts 1–10 distinct addresses that form the multisig set for governance operations (pause, upgrade). The `fee_to_setter` must be one of these signers. The quorum is a strict majority (`n/2 + 1`) of the distinct registered signers. Initialization and rotation reject duplicate signers; duplicate signatures in a governance call are also rejected.
+
+### Rotate the Factory Signers
+
+An existing signer set can be replaced by a strict majority of its current members:
+
+```bash
+stellar contract invoke \
+  --id $FACTORY_ID \
+  --source signer1 \
+  --network testnet \
+  -- \
+  rotate_signers \
+  --signers '["<CURRENT_SIGNER_1>", "<CURRENT_SIGNER_2>"]' \
+  --new_set '["<NEW_SIGNER_1>", "<NEW_SIGNER_2>", "<NEW_SIGNER_3>"]'
+```
+
+The replacement set must contain 1–10 distinct addresses. If it removes the current `fee_to_setter`, the first address in the replacement set becomes the new fee setter and the existing `setter` event is emitted. Rotation takes effect immediately; it is not timelocked. The `signers_rotated` event records the old and new sets.
 
 ### 4. Deploy and Initialize the Router
 

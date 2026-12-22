@@ -88,11 +88,7 @@ impl Factory {
             return Err(FactoryError::AlreadyInitialized);
         }
 
-        // Validate signers: must have between 1 and 10 (inclusive)
-        let signer_count = signers.len();
-        if !(1..=10).contains(&signer_count) {
-            return Err(FactoryError::InvalidSignerCount);
-        }
+        governance::validate_signer_set(&signers)?;
 
         if !signers.contains(&fee_to_setter) {
             return Err(FactoryError::Unauthorized);
@@ -433,6 +429,33 @@ impl Factory {
         let by = signers.get(0).ok_or(FactoryError::Unauthorized)?;
         Self::set_pair_frozen_state(&env, &pair, false)?;
         events::FactoryEvents::pair_unfrozen(&env, &pair, &by, env.ledger().sequence());
+        Ok(())
+    }
+
+    /// Replaces the registered multisig signer set after authorization by the
+    /// current set's strict majority. If the current fee setter is removed,
+    /// the first address in the replacement set becomes the new fee setter.
+    pub fn rotate_signers(
+        env: Env,
+        signers: Vec<Address>,
+        new_set: Vec<Address>,
+    ) -> Result<(), FactoryError> {
+        let mut factory_storage =
+            storage::get_factory_storage(&env).ok_or(FactoryError::NotInitialized)?;
+        governance::verify_multisig(&env, &factory_storage.signers, &signers)?;
+        governance::validate_signer_set(&new_set)?;
+
+        if !new_set.contains(&factory_storage.fee_to_setter) {
+            factory_storage.fee_to_setter =
+                new_set.get(0).ok_or(FactoryError::InvalidSignerCount)?;
+            events::FactoryEvents::fee_to_setter_set(&env, &factory_storage.fee_to_setter);
+        }
+
+        let old_set = factory_storage.signers.clone();
+        factory_storage.signers = new_set.clone();
+        storage::set_factory_storage(&env, &factory_storage);
+        storage::extend_instance_ttl(&env);
+        events::FactoryEvents::signers_rotated(&env, &old_set, &new_set);
         Ok(())
     }
 
@@ -832,7 +855,11 @@ impl Factory {
     }
 
     /// Executes a pending upgrade after the 72-hour timelock has elapsed.
-    pub fn execute_upgrade(env: Env) -> Result<(), FactoryError> {
+    /// Authorization is checked against the signer set active at execution.
+    pub fn execute_upgrade(env: Env, signers: Vec<Address>) -> Result<(), FactoryError> {
+        let factory_storage =
+            storage::get_factory_storage(&env).ok_or(FactoryError::NotInitialized)?;
+        governance::verify_multisig(&env, &factory_storage.signers, &signers)?;
         upgrade::execute_upgrade(&env)?;
         storage::extend_instance_ttl(&env);
         Ok(())

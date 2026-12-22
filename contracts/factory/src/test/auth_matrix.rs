@@ -15,6 +15,8 @@
 //! | `set_pair_stale_threshold`  | `(setter, pair, threshold)`                                   | the `fee_to_setter` |
 //! | `freeze_pair`              | `(signers, pair)`                                             | the `fee_to_setter` alone, or the signer quorum |
 //! | `unfreeze_pair`            | `(signers, pair)`                                             | the signer quorum only |
+//! | `rotate_signers`           | `(signers, new_set)`                                         | the current signer quorum |
+//! | `execute_upgrade`          | `(signers)`                                                  | the signer quorum active at execution |
 //! | `deposit_protocol_fee`     | `(pair, token, amount)`                                       | the `pair`          |
 //!
 //! Each setter entry point takes the claimed setter as an explicit argument and
@@ -29,7 +31,7 @@
 use coralswap_shared::auth_args;
 use coralswap_shared::test_support as auth;
 use soroban_sdk::testutils::Address as _;
-use soroban_sdk::{Address, BytesN, Env, Vec};
+use soroban_sdk::{Address, BytesN, Env, Val, Vec};
 
 use crate::{Factory, FactoryClient};
 
@@ -53,21 +55,273 @@ impl Ctx {
         // Initialization is fixture work, not the thing under test.
         env.mock_all_auths();
 
-        let factory_id = env.register(Factory, ());
-        let setter = Address::generate(&env);
-        let signers = Vec::from_array(&env, [Address::generate(&env)]);
+        let signer = Address::generate(&env);
+        let setter = signer.clone();
+        let signers = Vec::from_array(&env, [signer]);
         let empty_wasm = BytesN::from_array(&env, &[0u8; 32]);
         let stranger = Address::generate(&env);
         let pair = Address::generate(&env);
         let token = Address::generate(&env);
         let recipient = Address::generate(&env);
 
+        let factory_id = env.register(Factory, ());
         let factory = FactoryClient::new(&env, &factory_id);
         factory.initialize(&signers, &empty_wasm, &empty_wasm, &empty_wasm, &setter);
 
         Self { env, factory, factory_id, setter, stranger, pair, token, recipient }
     }
+}
 
+struct RotationCtx {
+    env: Env,
+    factory: FactoryClient<'static>,
+    factory_id: Address,
+    signers: Vec<Address>,
+}
+
+impl RotationCtx {
+    fn new() -> Self {
+        let env = Env::default();
+        let mut signers = Vec::new(&env);
+        for _ in 0..5 {
+            signers.push_back(Address::generate(&env));
+        }
+        let fee_to_setter = signers.get(0).unwrap();
+        let pair_wasm = BytesN::from_array(&env, &[1u8; 32]);
+        let lp_wasm = BytesN::from_array(&env, &[2u8; 32]);
+        let factory_id = env.register(Factory, ());
+        let factory = FactoryClient::new(&env, &factory_id);
+        factory.initialize(&signers, &pair_wasm, &pair_wasm, &lp_wasm, &fee_to_setter);
+        Self { env, factory, factory_id, signers }
+    }
+}
+
+fn allow_scoped_signers(
+    env: &Env,
+    factory_id: &Address,
+    method: &str,
+    actors: &[Address],
+    args: Vec<Val>,
+) {
+    let authorizations: std::vec::Vec<(Address, auth::Call)> = actors
+        .iter()
+        .map(|address| (address.clone(), auth::Call::new(factory_id, method, args.clone())))
+        .collect();
+    auth::allow_many(env, &authorizations);
+}
+
+mod signer_rotation_tests {
+    use super::*;
+    use coralswap_shared::auth_args;
+
+    #[test]
+    fn rotate_signers_requires_quorum_and_recomputes_threshold() {
+        let c = RotationCtx::new();
+        let a = c.signers.get(0).unwrap();
+        let b = c.signers.get(1).unwrap();
+        let d = Address::generate(&c.env);
+        let old_quorum = Vec::from_array(&c.env, [a.clone(), b.clone(), c.signers.get(2).unwrap()]);
+        let new_set = Vec::from_array(&c.env, [a.clone(), d.clone()]);
+        let rotate_args = auth_args!(&c.env, old_quorum.clone(), new_set.clone());
+
+        allow_scoped_signers(
+            &c.env,
+            &c.factory_id,
+            "rotate_signers",
+            &[a.clone(), b.clone(), c.signers.get(2).unwrap()],
+            rotate_args,
+        );
+        c.factory.rotate_signers(&old_quorum, &new_set);
+
+        let stale_signers = Vec::from_array(&c.env, [a.clone(), b.clone()]);
+        let pause_args = auth_args!(&c.env, stale_signers.clone());
+        allow_scoped_signers(
+            &c.env,
+            &c.factory_id,
+            "pause",
+            &[a.clone(), b.clone()],
+            pause_args,
+        );
+        let err = c.factory.try_pause(&stale_signers).unwrap_err().unwrap();
+        assert_eq!(err, crate::errors::FactoryError::Unauthorized);
+
+        let below_new_quorum = Vec::from_array(&c.env, [a.clone()]);
+        allow_scoped_signers(
+            &c.env,
+            &c.factory_id,
+            "pause",
+            &[a.clone()],
+            auth_args!(&c.env, below_new_quorum.clone()),
+        );
+        let err = c.factory.try_pause(&below_new_quorum).unwrap_err().unwrap();
+        assert_eq!(err, crate::errors::FactoryError::InsufficientSignatures);
+
+        let new_quorum = Vec::from_array(&c.env, [a.clone(), d.clone()]);
+        allow_scoped_signers(
+            &c.env,
+            &c.factory_id,
+            "pause",
+            &[a, d],
+            auth_args!(&c.env, new_quorum.clone()),
+        );
+        c.factory.pause(&new_quorum);
+        assert!(c.factory.is_paused());
+    }
+
+    #[test]
+    fn rotate_signers_validates_replacements_and_transfers_fee_setter() {
+        let c = RotationCtx::new();
+        let a = c.signers.get(0).unwrap();
+        let b = c.signers.get(1).unwrap();
+        let new_signer = Address::generate(&c.env);
+        let replacement = Vec::from_array(&c.env, [a.clone(), new_signer.clone()]);
+
+        let below_quorum = Vec::from_array(&c.env, [a.clone(), b.clone()]);
+        allow_scoped_signers(
+            &c.env,
+            &c.factory_id,
+            "rotate_signers",
+            &[a.clone(), b.clone()],
+            auth_args!(&c.env, below_quorum.clone(), replacement.clone()),
+        );
+        let err = c
+            .factory
+            .try_rotate_signers(&below_quorum, &replacement)
+            .unwrap_err()
+            .unwrap();
+        assert_eq!(err, crate::errors::FactoryError::InsufficientSignatures);
+
+        let quorum = Vec::from_array(
+            &c.env,
+            [a.clone(), b.clone(), c.signers.get(2).unwrap()],
+        );
+        let duplicate_replacement = Vec::from_array(&c.env, [a.clone(), a.clone()]);
+        allow_scoped_signers(
+            &c.env,
+            &c.factory_id,
+            "rotate_signers",
+            &[a.clone(), b, c.signers.get(2).unwrap()],
+            auth_args!(&c.env, quorum.clone(), duplicate_replacement.clone()),
+        );
+        let err = c
+            .factory
+            .try_rotate_signers(&quorum, &duplicate_replacement)
+            .unwrap_err()
+            .unwrap();
+        assert_eq!(err, crate::errors::FactoryError::DuplicateSigner);
+
+        let replacement_without_setter =
+            Vec::from_array(&c.env, [new_signer.clone(), Address::generate(&c.env)]);
+        allow_scoped_signers(
+            &c.env,
+            &c.factory_id,
+            "rotate_signers",
+            &[a.clone(), c.signers.get(1).unwrap(), c.signers.get(2).unwrap()],
+            auth_args!(&c.env, quorum.clone(), replacement_without_setter.clone()),
+        );
+        c.factory.rotate_signers(&quorum, &replacement_without_setter);
+        assert_eq!(c.factory.fee_to_setter(), Some(new_signer));
+    }
+
+    #[test]
+    fn rotate_signers_rejects_replacement_sets_outside_size_limits() {
+        let c = RotationCtx::new();
+        let a = c.signers.get(0).unwrap();
+        let b = c.signers.get(1).unwrap();
+        let third = c.signers.get(2).unwrap();
+        let quorum = Vec::from_array(&c.env, [a.clone(), b.clone(), third.clone()]);
+        let oversized = Vec::from_array(
+            &c.env,
+            [
+                a.clone(),
+                b.clone(),
+                third.clone(),
+                c.signers.get(3).unwrap(),
+                c.signers.get(4).unwrap(),
+                Address::generate(&c.env),
+                Address::generate(&c.env),
+                Address::generate(&c.env),
+                Address::generate(&c.env),
+                Address::generate(&c.env),
+                Address::generate(&c.env),
+            ],
+        );
+
+        for new_set in [Vec::new(&c.env), oversized] {
+            allow_scoped_signers(
+                &c.env,
+                &c.factory_id,
+                "rotate_signers",
+                &[a.clone(), b.clone(), third.clone()],
+                auth_args!(&c.env, quorum.clone(), new_set.clone()),
+            );
+            let err = c
+                .factory
+                .try_rotate_signers(&quorum, &new_set)
+                .unwrap_err()
+                .unwrap();
+            assert_eq!(err, crate::errors::FactoryError::InvalidSignerCount);
+        }
+    }
+
+    #[test]
+    fn pending_upgrade_execution_uses_current_signers() {
+        let c = RotationCtx::new();
+        let a = c.signers.get(0).unwrap();
+        let b = c.signers.get(1).unwrap();
+        let third = c.signers.get(2).unwrap();
+        let old_quorum = Vec::from_array(&c.env, [a.clone(), b.clone(), third.clone()]);
+        let new_hash = c.env.deployer().upload_contract_wasm(soroban_sdk::Bytes::new(&c.env));
+        let propose_args = auth_args!(&c.env, old_quorum.clone(), new_hash.clone());
+        allow_scoped_signers(
+            &c.env,
+            &c.factory_id,
+            "propose_upgrade",
+            &[a.clone(), b.clone(), third.clone()],
+            propose_args,
+        );
+        c.factory.propose_upgrade(&old_quorum, &new_hash);
+
+        let d = Address::generate(&c.env);
+        let new_set = Vec::from_array(&c.env, [a.clone(), d.clone()]);
+        let rotate_args = auth_args!(&c.env, old_quorum.clone(), new_set.clone());
+        allow_scoped_signers(
+            &c.env,
+            &c.factory_id,
+            "rotate_signers",
+            &[a.clone(), b.clone(), third],
+            rotate_args,
+        );
+        c.factory.rotate_signers(&old_quorum, &new_set);
+
+        allow_scoped_signers(
+            &c.env,
+            &c.factory_id,
+            "execute_upgrade",
+            &[a.clone(), b.clone()],
+            auth_args!(&c.env, Vec::from_array(&c.env, [a.clone(), b.clone()])),
+        );
+        let err = c
+            .factory
+            .try_execute_upgrade(&Vec::from_array(&c.env, [a.clone(), b.clone()]))
+            .unwrap_err()
+            .unwrap();
+        assert_eq!(err, crate::errors::FactoryError::Unauthorized);
+
+        let current_quorum = Vec::from_array(&c.env, [a.clone(), d.clone()]);
+        allow_scoped_signers(
+            &c.env,
+            &c.factory_id,
+            "execute_upgrade",
+            &[a.clone(), d],
+            auth_args!(&c.env, current_quorum.clone()),
+        );
+        let err = c.factory.try_execute_upgrade(&current_quorum).unwrap_err().unwrap();
+        assert_eq!(err, crate::errors::FactoryError::UpgradeTimelockNotExpired);
+    }
+}
+
+impl Ctx {
     /// Sets `fee_to` through a scoped authorization, so fee-dependent entry
     /// points can be exercised.
     fn set_fee_to(&self, fee_to: &Address, fee_bps: u32) {

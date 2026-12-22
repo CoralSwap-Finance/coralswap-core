@@ -205,6 +205,18 @@ pub fn allow_calls(env: &Env, address: &Address, calls: &[Call]) {
     env.mock_auths(&auths);
 }
 
+/// Authorizes one call for each address in the provided scoped call trees.
+pub fn allow_many(env: &Env, authorizations: &[(Address, Call)]) {
+    let roots: Vec<MockAuthInvoke> =
+        authorizations.iter().map(|(_, call)| build_invoke(call)).collect();
+    let auths: Vec<MockAuth> = roots
+        .iter()
+        .zip(authorizations.iter())
+        .map(|(root, (address, _))| MockAuth { address, invoke: root })
+        .collect();
+    env.mock_auths(&auths);
+}
+
 /// Authorizes nothing at all.
 ///
 /// For negative tests that assert an unauthorized caller is rejected: the

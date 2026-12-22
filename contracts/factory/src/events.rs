@@ -1,4 +1,4 @@
-use soroban_sdk::{contractevent, Address, Env};
+use soroban_sdk::{contractevent, Address, Env, Symbol, Vec};
 
 /// Emitted by `Factory::freeze_pair` the moment a pool is halted.
 ///
@@ -99,6 +99,13 @@ impl FactoryEvents {
         env.events().publish((soroban_sdk::symbol_short!("setter"),), new_setter.clone());
     }
 
+    pub fn signers_rotated(env: &Env, old_set: &Vec<Address>, new_set: &Vec<Address>) {
+        env.events().publish(
+            (Symbol::new(env, "signers_rotated"),),
+            (old_set.clone(), new_set.clone()),
+        );
+    }
+
     pub fn protocol_fee_updated(
         env: &Env,
         old_fee_bps: u32,
@@ -188,6 +195,7 @@ const _: () = assert!(is_convention_symbol("pair_fee"));
 const _: () = assert!(is_convention_symbol("protocol_fee_collected"));
 const _: () = assert!(is_convention_symbol("prop_qued"));
 const _: () = assert!(is_convention_symbol("prop_exec"));
+const _: () = assert!(is_convention_symbol("signers_rotated"));
 // `#[contractevent]` derives the topic symbol from the struct name (snake
 // cased) rather than from a literal, so it cannot be caught by the emitters'
 // literals above — mirror the derived names here instead.

@@ -27,7 +27,7 @@ times (cadence math is documented in the shared crate).
 
 | Entry | Type | Written by | Refresh point |
 |---|---|---|---|
-| `Factory` (signers, wasm hashes, version, pause, fee config) | instance | `initialize`, `pause`, `unpause`, `set_fee_to`, `set_fee_to_setter`, `propose_upgrade`, `execute_upgrade`, `cancel_upgrade` | every write (`storage::extend_instance_ttl`) |
+| `Factory` (signers, wasm hashes, version, pause, fee config) | instance | `initialize`, `pause`, `unpause`, `rotate_signers`, `set_fee_to`, `set_fee_to_setter`, `propose_upgrade`, `execute_upgrade`, `cancel_upgrade` | every write (`storage::extend_instance_ttl`) |
 | `Pair(t0, t1)` registry | instance | `create_pair` | `create_pair` |
 | `PairList`, `TotalPairs` | instance | `create_pair` | `create_pair` |
 | `PendingUpgrade` | instance | `propose_upgrade`, `cancel_upgrade` | `propose_upgrade` |
