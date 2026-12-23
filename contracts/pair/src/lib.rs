@@ -37,7 +37,8 @@ use soroban_sdk::{
 use storage::{
     get_fee_state, get_frozen, get_lp_token_paused, get_pair_state, get_pending_lp,
     get_pending_lp_total, set_fee_state, set_frozen, set_lp_token_paused, set_pair_state,
-    set_pending_lp, set_pending_lp_total, set_reentrancy_guard, FeeState, ReentrancyGuard,
+    set_pending_lp, set_pending_lp_total, set_reentrancy_guard, FeeState, PairStorage,
+    ReentrancyGuard,
 };
 
 /// Error surface of the LP-token client declared above.
@@ -147,6 +148,26 @@ pub struct FeeStateView {
 
 #[contract]
 pub struct Pair;
+
+enum SwapAmountMode {
+    ExactOutput {
+        amount_a_in: i128,
+        amount_b_in: i128,
+        amount_a_out: i128,
+        amount_b_out: i128,
+        balance_a: i128,
+        balance_b: i128,
+    },
+    ExactInput {
+        amount_a_in: i128,
+        amount_b_in: i128,
+    },
+}
+
+struct SwapResult {
+    amount_a_out: i128,
+    amount_b_out: i128,
+}
 
 #[contractimpl]
 impl Pair {
@@ -708,6 +729,12 @@ impl Pair {
     // Burn single-side
     // ─────────────────────────────────────────
 
+    /// Burns LP tokens into `preferred_token`, swapping the other share through
+    /// the same fee and reserve accounting used by `swap`.
+    ///
+    /// Returns `DustAmount` if either reserve would fall below
+    /// `MINIMUM_RESERVE` or the internal swap leg rounds to zero. A successful
+    /// internal leg emits the standard `swap` event.
     pub fn burn_single_side(
         env: Env,
         to: Address,
@@ -723,7 +750,7 @@ impl Pair {
         ensure_not_frozen(&env)?;
 
         let mut state = get_pair_state(&env).ok_or(PairError::NotInitialized)?;
-        let fee_state = get_fee_state(&env).ok_or(PairError::NotInitialized)?;
+        let mut fee_state = get_fee_state(&env).ok_or(PairError::NotInitialized)?;
 
         // A paused LP token must not be able to release reserves (issue #313).
         ensure_lp_token_not_paused(&env)?;
@@ -787,27 +814,32 @@ impl Pair {
         let reserve_unwanted_post_burn =
             reserve_unwanted.checked_sub(share_unwanted).ok_or(PairError::Overflow)?;
 
-        let fee_bps = dynamic_fee::compute_fee_bps(&fee_state);
+        if reserve_preferred_post_burn < coralswap_shared::MINIMUM_RESERVE
+            || reserve_unwanted_post_burn < coralswap_shared::MINIMUM_RESERVE
+        {
+            return Err(PairError::DustAmount);
+        }
 
-        // Same quote math as swaps and the router (shared implementation).
-        // A dust-sized swap leg is tolerated here and simply yields 0 out.
-        // With the preferred side already drained by the burn there is nothing to
-        // swap into, so the leg yields 0 (the shared quote rejects a 0 reserve).
-        let swap_out = if reserve_preferred_post_burn == 0 {
-            0
+        if prefer_a {
+            state.reserve_a = reserve_preferred_post_burn;
+            state.reserve_b = reserve_unwanted_post_burn;
         } else {
-            match math::get_amount_out(
-                share_unwanted,
-                reserve_unwanted_post_burn,
-                reserve_preferred_post_burn,
-                fee_bps,
-            ) {
-                Ok(out) => out,
-                Err(PairError::DustAmount) => 0,
-                Err(err) => return Err(err),
-            }
-        };
-        let fee_bps = fee_bps as i128;
+            state.reserve_a = reserve_unwanted_post_burn;
+            state.reserve_b = reserve_preferred_post_burn;
+        }
+
+        let swap = Self::apply_swap_accounting(
+            &env,
+            &mut state,
+            &mut fee_state,
+            if prefer_a {
+                SwapAmountMode::ExactInput { amount_a_in: 0, amount_b_in: share_unwanted }
+            } else {
+                SwapAmountMode::ExactInput { amount_a_in: share_unwanted, amount_b_in: 0 }
+            },
+            &to,
+        )?;
+        let swap_out = if prefer_a { swap.amount_a_out } else { swap.amount_b_out };
 
         let total_out = share_preferred.checked_add(swap_out).ok_or(PairError::Overflow)?;
 
@@ -815,50 +847,11 @@ impl Pair {
             return Err(PairError::SlippageExceeded);
         }
 
-        // Final reserves: unwanted is net-unchanged (burned share re-enters as swap input)
-        let reserve_preferred_final =
-            reserve_preferred_post_burn.checked_sub(swap_out).ok_or(PairError::Overflow)?;
-        let reserve_unwanted_final = reserve_unwanted;
-
-        // K invariant check against post-burn baseline (swap leg must not violate K)
-        let k_before = reserve_preferred_post_burn
-            .checked_mul(reserve_unwanted_post_burn)
-            .ok_or(PairError::Overflow)?
-            .checked_mul(100_000_000)
-            .ok_or(PairError::Overflow)?;
-
-        let balance_preferred_adj = reserve_preferred_final
-            .checked_mul(math::BPS_DENOMINATOR)
-            .ok_or(PairError::Overflow)?;
-
-        let balance_unwanted_adj = reserve_unwanted_final
-            .checked_mul(math::BPS_DENOMINATOR)
-            .ok_or(PairError::Overflow)?
-            .checked_sub(share_unwanted.checked_mul(fee_bps).ok_or(PairError::Overflow)?)
-            .ok_or(PairError::Overflow)?;
-
-        let k_after =
-            balance_preferred_adj.checked_mul(balance_unwanted_adj).ok_or(PairError::Overflow)?;
-
-        if k_after < k_before {
-            return Err(PairError::InvalidK);
-        }
-
         let contract = env.current_contract_address();
         TokenClient::new(&env, &preferred_token).transfer(&contract, &to, &total_out);
 
-        if prefer_a {
-            state.reserve_a = reserve_preferred_final;
-            state.reserve_b = reserve_unwanted_final;
-        } else {
-            state.reserve_a = reserve_unwanted_final;
-            state.reserve_b = reserve_preferred_final;
-        }
-
-        state.k_last = state.reserve_a.checked_mul(state.reserve_b).ok_or(PairError::Overflow)?;
-        state.block_timestamp_last = env.ledger().timestamp();
-
         set_pair_state(&env, &state);
+        set_fee_state(&env, &fee_state);
         Self::extend_instance_ttl(&env);
 
         PairEvents::burn_single_side(&env, &to, lp_amount, &preferred_token, total_out);
@@ -1040,47 +1033,20 @@ impl Pair {
         Ok(())
     }
 
-    fn swap_inner(
+    fn apply_swap_accounting(
         env: &Env,
-        amount_a_out: i128,
-        amount_b_out: i128,
+        pair: &mut PairStorage,
+        fee_state: &mut FeeState,
+        mode: SwapAmountMode,
         to: &Address,
-    ) -> Result<(), PairError> {
-        if amount_a_out <= 0 && amount_b_out <= 0 {
-            return Err(PairError::InsufficientOutputAmount);
-        }
-        let mut pair = get_pair_state(env).ok_or(PairError::NotInitialized)?;
-        let mut fee_state = get_fee_state(env).ok_or(PairError::NotInitialized)?;
-
-        if amount_a_out >= pair.reserve_a || amount_b_out >= pair.reserve_b {
-            return Err(PairError::InsufficientLiquidity);
-        }
-        // Reserve floor (issue 393): swaps must leave at least MINIMUM_RESERVE
-        // on each side.
-        let reserve_a_left = pair.reserve_a.checked_sub(amount_a_out).ok_or(PairError::Overflow)?;
-        let reserve_b_left = pair.reserve_b.checked_sub(amount_b_out).ok_or(PairError::Overflow)?;
-        if reserve_a_left < coralswap_shared::MINIMUM_RESERVE
-            || reserve_b_left < coralswap_shared::MINIMUM_RESERVE
-        {
-            return Err(PairError::DustAmount);
-        }
-
-        // Store pre-swap reserves for price delta calculation
+    ) -> Result<SwapResult, PairError> {
         let reserve_a_before = pair.reserve_a;
         let reserve_b_before = pair.reserve_b;
 
-        dynamic_fee::decay_stale_ema(env, &mut fee_state);
-        let dynamic_fee_bps = dynamic_fee::compute_fee_bps(&fee_state);
-
-        // Per-pair fee override (issue #132): if the factory has an override
-        // installed for this pair, it takes precedence over the dynamic fee.
-        // A failing or missing factory call must NOT revert the swap, so we
-        // fall back to the dynamic fee in that case.
-        //
-        // `Some(0)` is treated as "no override" as well: the factory never
-        // persists a zero rate (issue #311), but a legacy value or a hostile
-        // factory must not be able to silently zero this pair's swap fee.
+        dynamic_fee::decay_stale_ema(env, fee_state);
+        let dynamic_fee_bps = dynamic_fee::compute_fee_bps(fee_state);
         let contract_address = env.current_contract_address();
+        // A missing or failing factory override falls back to the decayed dynamic fee.
         let fee_bps = match FactoryClient::new(env, &pair.factory)
             .try_get_pair_fee_override(&contract_address)
         {
@@ -1088,42 +1054,76 @@ impl Pair {
             _ => dynamic_fee_bps,
         };
 
-        if amount_a_out > 0 {
-            TokenClient::new(env, &pair.token_a).transfer(&contract_address, to, &amount_a_out);
-        }
-
-        if amount_b_out > 0 {
-            TokenClient::new(env, &pair.token_b).transfer(&contract_address, to, &amount_b_out);
-        }
-
-        // Token transfers made before this call are counted as swap input,
-        // including unsolicited donations. Such a donation can relax the
-        // fee-adjusted K check only by its own input amount; it does not bypass
-        // the invariant. Call sync() first to recognize it as reserves instead.
-        let balance_a = TokenClient::new(env, &pair.token_a).balance(&contract_address);
-
-        let balance_b = TokenClient::new(env, &pair.token_b).balance(&contract_address);
-
-        let amount_a_in = (balance_a - (pair.reserve_a - amount_a_out)).max(0);
-
-        let amount_b_in = (balance_b - (pair.reserve_b - amount_b_out)).max(0);
+        let (amount_a_in, amount_b_in, amount_a_out, amount_b_out, balance_a, balance_b) =
+            match mode {
+                SwapAmountMode::ExactOutput {
+                    amount_a_in,
+                    amount_b_in,
+                    amount_a_out,
+                    amount_b_out,
+                    balance_a,
+                    balance_b,
+                } => (amount_a_in, amount_b_in, amount_a_out, amount_b_out, balance_a, balance_b),
+                SwapAmountMode::ExactInput { amount_a_in, amount_b_in } => {
+                    if (amount_a_in > 0) == (amount_b_in > 0) {
+                        return Err(PairError::InsufficientInputAmount);
+                    }
+                    let (amount_a_out, amount_b_out) = if amount_a_in > 0 {
+                        (
+                            0,
+                            math::get_amount_out(
+                                amount_a_in,
+                                pair.reserve_a,
+                                pair.reserve_b,
+                                fee_bps,
+                            )?,
+                        )
+                    } else {
+                        (
+                            math::get_amount_out(
+                                amount_b_in,
+                                pair.reserve_b,
+                                pair.reserve_a,
+                                fee_bps,
+                            )?,
+                            0,
+                        )
+                    };
+                    let balance_a = pair
+                        .reserve_a
+                        .checked_add(amount_a_in)
+                        .and_then(|balance| balance.checked_sub(amount_a_out))
+                        .ok_or(PairError::Overflow)?;
+                    let balance_b = pair
+                        .reserve_b
+                        .checked_add(amount_b_in)
+                        .and_then(|balance| balance.checked_sub(amount_b_out))
+                        .ok_or(PairError::Overflow)?;
+                    (amount_a_in, amount_b_in, amount_a_out, amount_b_out, balance_a, balance_b)
+                }
+            };
 
         if amount_a_in <= 0 && amount_b_in <= 0 {
             return Err(PairError::InsufficientInputAmount);
         }
+        if amount_a_out < 0
+            || amount_b_out < 0
+            || amount_a_out >= pair.reserve_a
+            || amount_b_out >= pair.reserve_b
+        {
+            return Err(PairError::InsufficientLiquidity);
+        }
 
         let fee = fee_bps as i128;
-
         let balance_a_adj = balance_a
             .checked_mul(math::BPS_DENOMINATOR)
             .ok_or(PairError::Overflow)?
-            .checked_sub(amount_a_in * fee)
+            .checked_sub(amount_a_in.checked_mul(fee).ok_or(PairError::Overflow)?)
             .ok_or(PairError::Overflow)?;
-
         let balance_b_adj = balance_b
             .checked_mul(math::BPS_DENOMINATOR)
             .ok_or(PairError::Overflow)?
-            .checked_sub(amount_b_in * fee)
+            .checked_sub(amount_b_in.checked_mul(fee).ok_or(PairError::Overflow)?)
             .ok_or(PairError::Overflow)?;
 
         let k_before = pair
@@ -1132,17 +1132,12 @@ impl Pair {
             .ok_or(PairError::Overflow)?
             .checked_mul(100_000_000)
             .ok_or(PairError::Overflow)?;
-
         let k_after = balance_a_adj.checked_mul(balance_b_adj).ok_or(PairError::Overflow)?;
-
         if k_after < k_before {
             return Err(PairError::InvalidK);
         }
 
-        // Protocol fee model: the factory's fee_bps is the protocol's share of
-        // the swap fee already charged by this pair (not an additional fee).
-        // It is expressed in basis points of that fee: 0 = no protocol cut,
-        // 10000 = the entire swap fee goes to the protocol.
+        // The protocol fee is a share of the charged swap fee, paid from the input token.
         let protocol_fee_to = match FactoryClient::new(env, &pair.factory).try_get_fee_to() {
             Ok(Ok(Some(fee_to))) => Some(fee_to),
             _ => None,
@@ -1151,7 +1146,6 @@ impl Pair {
             Ok(Ok(bps)) => bps.min(10_000),
             _ => 0,
         };
-
         let protocol_fee_a = if protocol_fee_to.is_some() && protocol_fee_bps > 0 && amount_a_in > 0
         {
             amount_a_in.saturating_mul(fee).saturating_mul(protocol_fee_bps as i128) / 100_000_000
@@ -1209,59 +1203,41 @@ impl Pair {
 
         pair.reserve_a = balance_a.checked_sub(protocol_fee_a).ok_or(PairError::Overflow)?;
         pair.reserve_b = balance_b.checked_sub(protocol_fee_b).ok_or(PairError::Overflow)?;
+        if pair.reserve_a < coralswap_shared::MINIMUM_RESERVE
+            || pair.reserve_b < coralswap_shared::MINIMUM_RESERVE
+        {
+            return Err(PairError::DustAmount);
+        }
         pair.k_last = pair.reserve_a.checked_mul(pair.reserve_b).ok_or(PairError::Overflow)?;
-
         pair.block_timestamp_last = env.ledger().timestamp();
 
-        // --- Update volatility tracking after reserves change ---
-        // Compute price delta as the absolute change in the price ratio.
-        // price_before = reserve_b_before / reserve_a_before (scaled)
-        // price_after  = reserve_b / reserve_a (scaled)
-        // price_delta  = |price_after - price_before| (scaled)
-        const SCALE: i128 = 100_000_000_000_000; // 1e14, matches dynamic_fee::SCALE
-
+        const SCALE: i128 = 100_000_000_000_000;
         if reserve_a_before > 0 && reserve_b_before > 0 && pair.reserve_a > 0 && pair.reserve_b > 0
         {
-            // price_before = (reserve_b_before * SCALE) / reserve_a_before
             let price_before = reserve_b_before
                 .checked_mul(SCALE)
-                .and_then(|v| v.checked_div(reserve_a_before))
+                .and_then(|value| value.checked_div(reserve_a_before))
                 .unwrap_or(0);
-
-            // price_after = (reserve_b * SCALE) / reserve_a
             let price_after = pair
                 .reserve_b
                 .checked_mul(SCALE)
-                .and_then(|v| v.checked_div(pair.reserve_a))
+                .and_then(|value| value.checked_div(pair.reserve_a))
                 .unwrap_or(0);
-
-            // price_delta_abs = |price_after - price_before|
             let price_delta_abs = if price_after > price_before {
                 price_after - price_before
             } else {
                 price_before - price_after
             };
-
-            // trade_size = total input amount (in terms of reserve A equivalent)
-            // For simplicity, use the larger of the two inputs
             let trade_size = amount_a_in.max(amount_b_in);
-
-            // total_reserve = reserve_a + reserve_b (simple sum for size weighting)
             let total_reserve = pair.reserve_a.saturating_add(pair.reserve_b);
-
-            // Update volatility (ignore errors to not break swaps on edge cases)
             let _ = dynamic_fee::update_volatility(
                 env,
-                &mut fee_state,
+                fee_state,
                 price_delta_abs,
                 trade_size,
                 total_reserve,
             );
         }
-
-        set_pair_state(env, &pair);
-        set_fee_state(env, &fee_state);
-        Self::extend_instance_ttl(env);
 
         PairEvents::swap(
             env,
@@ -1275,6 +1251,65 @@ impl Pair {
             fee_bps,
             to,
         );
+
+        Ok(SwapResult { amount_a_out, amount_b_out })
+    }
+
+    fn swap_inner(
+        env: &Env,
+        amount_a_out: i128,
+        amount_b_out: i128,
+        to: &Address,
+    ) -> Result<(), PairError> {
+        if amount_a_out <= 0 && amount_b_out <= 0 {
+            return Err(PairError::InsufficientOutputAmount);
+        }
+        let mut pair = get_pair_state(env).ok_or(PairError::NotInitialized)?;
+        let mut fee_state = get_fee_state(env).ok_or(PairError::NotInitialized)?;
+
+        if amount_a_out >= pair.reserve_a || amount_b_out >= pair.reserve_b {
+            return Err(PairError::InsufficientLiquidity);
+        }
+        let contract_address = env.current_contract_address();
+
+        if amount_a_out > 0 {
+            TokenClient::new(env, &pair.token_a).transfer(&contract_address, to, &amount_a_out);
+        }
+
+        if amount_b_out > 0 {
+            TokenClient::new(env, &pair.token_b).transfer(&contract_address, to, &amount_b_out);
+        }
+
+        // Token transfers made before this call are counted as swap input,
+        // including unsolicited donations. Such a donation can relax the
+        // fee-adjusted K check only by its own input amount; it does not bypass
+        // the invariant. Call sync() first to recognize it as reserves instead.
+        let balance_a = TokenClient::new(env, &pair.token_a).balance(&contract_address);
+
+        let balance_b = TokenClient::new(env, &pair.token_b).balance(&contract_address);
+
+        let amount_a_in = (balance_a - (pair.reserve_a - amount_a_out)).max(0);
+
+        let amount_b_in = (balance_b - (pair.reserve_b - amount_b_out)).max(0);
+
+        Self::apply_swap_accounting(
+            env,
+            &mut pair,
+            &mut fee_state,
+            SwapAmountMode::ExactOutput {
+                amount_a_in,
+                amount_b_in,
+                amount_a_out,
+                amount_b_out,
+                balance_a,
+                balance_b,
+            },
+            to,
+        )?;
+
+        set_pair_state(env, &pair);
+        set_fee_state(env, &fee_state);
+        Self::extend_instance_ttl(env);
 
         Ok(())
     }

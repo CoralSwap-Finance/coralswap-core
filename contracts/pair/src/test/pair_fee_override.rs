@@ -29,8 +29,21 @@ impl MockFactory {
         env.storage().instance().get(&(soroban_sdk::symbol_short!("ovr"), pair))
     }
 
+    pub fn get_fee_to(env: Env) -> Option<Address> {
+        env.storage().instance().get(&soroban_sdk::symbol_short!("fee_to"))
+    }
+
+    pub fn get_fee_bps(env: Env) -> u32 {
+        env.storage().instance().get(&soroban_sdk::symbol_short!("fee_bps")).unwrap_or(0)
+    }
+
     pub fn set(env: Env, pair: Address, fee_bps: u32) {
         env.storage().instance().set(&(soroban_sdk::symbol_short!("ovr"), pair), &fee_bps);
+    }
+
+    pub fn set_protocol(env: Env, fee_to: Address, fee_bps: u32) {
+        env.storage().instance().set(&soroban_sdk::symbol_short!("fee_to"), &fee_to);
+        env.storage().instance().set(&soroban_sdk::symbol_short!("fee_bps"), &fee_bps);
     }
 }
 
@@ -46,7 +59,9 @@ struct EnvHarness {
     factory: Address,
     token_a: Address,
     _token_b: Address,
+    lp: Address,
     pair: Address,
+    user: Address,
 }
 
 fn setup_harness() -> EnvHarness {
@@ -83,7 +98,7 @@ fn setup_harness() -> EnvHarness {
 
     StellarAssetClient::new(&env, &token_a).mint(&user, &100_000_i128);
 
-    EnvHarness { env, factory, token_a, _token_b, pair }
+    EnvHarness { env, factory, token_a, _token_b, lp, pair, user }
 }
 
 // ---------------------------------------------------------------------------
@@ -129,6 +144,52 @@ fn swap_succeeds_with_override_set() {
     StellarAssetClient::new(&h.env, &h.token_a).mint(&user, &100_000_i128);
     TokenClient::new(&h.env, &h.token_a).transfer(&user, &h.pair, &10_000_i128);
     pair_client.swap(&0, &5_000_i128, &user);
+}
+
+#[test]
+fn burn_single_side_uses_factory_fee_override() {
+    let h = setup_harness();
+    MockFactoryClient::new(&h.env, &h.factory).set(&h.pair, &100u32);
+
+    let pair = PairClient::new(&h.env, &h.pair);
+    let lp = LpTokenClient::new(&h.env, &h.lp);
+    let reserve_a = 1_000_000i128;
+    let reserve_b = 1_000_000i128;
+    let lp_amount = 100_000i128;
+    let burnable_supply = lp.total_supply() - crate::math::MINIMUM_LIQUIDITY;
+    let share_a = lp_amount * reserve_a / burnable_supply;
+    let share_b = lp_amount * reserve_b / burnable_supply;
+    let expected_override_out =
+        crate::math::get_amount_out(share_b, reserve_b - share_b, reserve_a - share_a, 100)
+            .unwrap();
+    let dynamic_fee_out =
+        crate::math::get_amount_out(share_b, reserve_b - share_b, reserve_a - share_a, 30).unwrap();
+
+    let amount_out = pair.burn_single_side(&h.user, &lp_amount, &h.token_a, &1);
+
+    assert_ne!(expected_override_out, dynamic_fee_out);
+    assert_eq!(amount_out, share_a + expected_override_out);
+}
+
+#[test]
+fn burn_single_side_applies_protocol_fee_to_swap_input() {
+    let h = setup_harness();
+    let fee_to = Address::generate(&h.env);
+    MockFactoryClient::new(&h.env, &h.factory).set(&h.pair, &100u32);
+    MockFactoryClient::new(&h.env, &h.factory).set_protocol(&fee_to, &5_000u32);
+
+    let pair = PairClient::new(&h.env, &h.pair);
+    let lp = LpTokenClient::new(&h.env, &h.lp);
+    let reserve = 1_000_000i128;
+    let lp_amount = 100_000i128;
+    let burnable_supply = lp.total_supply() - crate::math::MINIMUM_LIQUIDITY;
+    let share_b = lp_amount * reserve / burnable_supply;
+    let expected_protocol_fee = share_b * 100 * 5_000 / 100_000_000;
+
+    pair.burn_single_side(&h.user, &lp_amount, &h.token_a, &1);
+
+    assert_eq!(TokenClient::new(&h.env, &h._token_b).balance(&fee_to), expected_protocol_fee);
+    assert_eq!(pair.get_reserves().1, reserve - expected_protocol_fee);
 }
 
 #[test]
