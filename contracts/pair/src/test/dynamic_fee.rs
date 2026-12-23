@@ -1,7 +1,10 @@
 use crate::dynamic_fee::{
-    compute_fee_bps, decay_stale_ema, update_volatility, DEFAULT_STALE_LEDGER_THRESHOLD,
+    compute_fee_bps, decay_stale_ema, update_volatility, DEFAULT_RAMP_UP_MULTIPLIER,
+    DEFAULT_STALE_LEDGER_THRESHOLD,
 };
+use crate::math::{get_amount_out, relative_price_move};
 use crate::storage::FeeState;
+use proptest::prelude::*;
 use soroban_sdk::{testutils::Ledger, Env};
 
 #[allow(dead_code)]
@@ -10,11 +13,11 @@ const SCALE: i128 = 100_000_000_000_000; // 1e14
 fn default_fee_state() -> FeeState {
     FeeState {
         vol_accumulator: 0,
-        ema_alpha: SCALE / 20, // 5%
+        ema_alpha: SCALE / 10, // 10%, matching Pair::initialize
         baseline_fee_bps: 30,
         min_fee_bps: 5,
         max_fee_bps: 100,
-        ramp_up_multiplier: 2,
+        ramp_up_multiplier: DEFAULT_RAMP_UP_MULTIPLIER,
         cooldown_divisor: 2,
         last_fee_update: 0,
         decay_threshold_blocks: 100,
@@ -42,11 +45,11 @@ fn test_update_volatility_increases_accumulator() {
     let env = Env::default();
     let mut fee_state = default_fee_state();
 
-    let price_delta = 1_000_000_000_000; // 0.01 * SCALE
-    let trade_size = 1_000_000;
-    let total_reserve = 10_000_000;
+    let relative_move = 1_000_000_000_000; // 0.01 * SCALE
+    let amount_in = 1_000_000;
+    let reserve_in = 10_000_000;
 
-    update_volatility(&env, &mut fee_state, price_delta, trade_size, total_reserve).unwrap();
+    update_volatility(&env, &mut fee_state, relative_move, amount_in, reserve_in).unwrap();
 
     // Accumulator should increase from 0
     assert!(fee_state.vol_accumulator > 0);
@@ -58,14 +61,14 @@ fn test_update_volatility_small_trade_has_less_impact() {
     let mut fee_state_small = default_fee_state();
     let mut fee_state_large = default_fee_state();
 
-    let price_delta = 1_000_000_000_000;
-    let total_reserve = 10_000_000;
+    let relative_move = 1_000_000_000_000;
+    let reserve_in = 10_000_000;
 
     // Small trade: 1% of reserves
-    update_volatility(&env, &mut fee_state_small, price_delta, 100_000, total_reserve).unwrap();
+    update_volatility(&env, &mut fee_state_small, relative_move, 100_000, reserve_in).unwrap();
 
     // Large trade: 10% of reserves
-    update_volatility(&env, &mut fee_state_large, price_delta, 1_000_000, total_reserve).unwrap();
+    update_volatility(&env, &mut fee_state_large, relative_move, 1_000_000, reserve_in).unwrap();
 
     // Large trade should have more impact
     assert!(fee_state_large.vol_accumulator > fee_state_small.vol_accumulator);
@@ -76,16 +79,16 @@ fn test_update_volatility_ema_smoothing() {
     let env = Env::default();
     let mut fee_state = default_fee_state();
 
-    let price_delta = 1_000_000_000_000;
-    let trade_size = 1_000_000;
-    let total_reserve = 10_000_000;
+    let relative_move = 1_000_000_000_000;
+    let amount_in = 1_000_000;
+    let reserve_in = 10_000_000;
 
     // First update
-    update_volatility(&env, &mut fee_state, price_delta, trade_size, total_reserve).unwrap();
+    update_volatility(&env, &mut fee_state, relative_move, amount_in, reserve_in).unwrap();
     let first_value = fee_state.vol_accumulator;
 
     // Second update with same parameters
-    update_volatility(&env, &mut fee_state, price_delta, trade_size, total_reserve).unwrap();
+    update_volatility(&env, &mut fee_state, relative_move, amount_in, reserve_in).unwrap();
     let second_value = fee_state.vol_accumulator;
 
     // EMA should smooth: second value should be higher but not double
@@ -98,14 +101,159 @@ fn test_update_volatility_prevents_manipulation_by_tiny_trades() {
     let env = Env::default();
     let mut fee_state = default_fee_state();
 
-    let price_delta = 10_000_000_000_000; // Large price delta
+    let relative_move = 10_000_000_000_000; // Large relative move
     let tiny_trade = 1; // Extremely small trade
-    let total_reserve = 10_000_000;
+    let reserve_in = 10_000_000;
 
-    update_volatility(&env, &mut fee_state, price_delta, tiny_trade, total_reserve).unwrap();
+    update_volatility(&env, &mut fee_state, relative_move, tiny_trade, reserve_in).unwrap();
 
     // Impact should be minimal due to size weighting
-    assert!(fee_state.vol_accumulator < price_delta / 1000);
+    assert!(fee_state.vol_accumulator < relative_move / 1000);
+}
+
+fn fee_after_trade(
+    reserve_a: i128,
+    reserve_b: i128,
+    input_a: bool,
+    trade_bps: i128,
+) -> u32 {
+    let (reserve_in, reserve_out) =
+        if input_a { (reserve_a, reserve_b) } else { (reserve_b, reserve_a) };
+    let amount_in = reserve_in * trade_bps / 10_000;
+    let amount_out = get_amount_out(amount_in, reserve_in, reserve_out, 30).unwrap();
+    let (reserve_a_after, reserve_b_after) = if input_a {
+        (reserve_a + amount_in, reserve_b - amount_out)
+    } else {
+        (reserve_a - amount_out, reserve_b + amount_in)
+    };
+
+    let observation =
+        relative_price_move(reserve_a, reserve_b, reserve_a_after, reserve_b_after).unwrap();
+    let mut state = default_fee_state();
+    update_volatility(&Env::default(), &mut state, observation, amount_in, reserve_in).unwrap();
+    compute_fee_bps(&state)
+}
+
+#[test]
+fn fee_response_is_independent_of_token_order_and_pool_ratio() {
+    let pool_shapes = [
+        (1_000_000_000_000, 1_000_000_000_000),
+        (1_000_000_000, 1_000_000_000_000_000),
+        (1_000_000_000_000_000, 1_000_000_000),
+    ];
+
+    for trade_bps in [10, 1_000] {
+        let fees: Vec<u32> = pool_shapes
+            .iter()
+            .flat_map(|(reserve_a, reserve_b)| {
+                [
+                    fee_after_trade(*reserve_a, *reserve_b, true, trade_bps),
+                    fee_after_trade(*reserve_a, *reserve_b, false, trade_bps),
+                ]
+            })
+            .collect();
+        let min_fee = *fees.iter().min().unwrap();
+        let max_fee = *fees.iter().max().unwrap();
+
+        assert!(
+            max_fee - min_fee <= 1,
+            "fees must match across reserve ratios and token order: {fees:?}"
+        );
+        if trade_bps == 10 {
+            assert!(
+                max_fee <= 31,
+                "a 0.1% trade must stay within one bps of baseline: {fees:?}"
+            );
+        } else {
+            assert!(min_fee > 30, "a 10% trade should raise the fee: {fees:?}");
+        }
+    }
+}
+
+#[test]
+fn max_input_fraction_uses_each_tokens_own_reserve() {
+    assert_eq!(
+        crate::math::max_input_fraction(
+            1_000_000,
+            1_000_000_000,
+            1_000_000_000_000,
+            1_000_000_000_000_000
+        ),
+        Ok((1_000_000, 1_000_000_000))
+    );
+    assert_eq!(
+        crate::math::max_input_fraction(
+            1_000_000,
+            1_000_000_000,
+            2_000_000_000_000,
+            1_000_000_000_000_000
+        ),
+        Ok((2_000_000_000_000, 1_000_000_000_000_000))
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 10_000,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn relative_price_move_is_symmetric_across_reserve_ratios(
+        base in 1_000_000_000i128..=1_000_000_000_000,
+        exponent in -9i32..=9,
+        trade_bps in 1i128..=1_000,
+        input_a in any::<bool>(),
+    ) {
+        let factor = 10_i128.pow(exponent.unsigned_abs());
+        let (reserve_a, reserve_b) = if exponent >= 0 {
+            (base, base * factor)
+        } else {
+            (base * factor, base)
+        };
+        let (reserve_a_after, reserve_b_after) = if input_a {
+            (
+                reserve_a + reserve_a * trade_bps / 10_000,
+                reserve_b - reserve_b * trade_bps / 20_000,
+            )
+        } else {
+            (
+                reserve_a - reserve_a * trade_bps / 20_000,
+                reserve_b + reserve_b * trade_bps / 10_000,
+            )
+        };
+
+        let observation = relative_price_move(
+            reserve_a,
+            reserve_b,
+            reserve_a_after,
+            reserve_b_after,
+        )
+        .unwrap();
+        let mirrored_observation = relative_price_move(
+            reserve_b,
+            reserve_a,
+            reserve_b_after,
+            reserve_a_after,
+        )
+        .unwrap();
+
+        prop_assert_eq!(observation, mirrored_observation);
+        prop_assert!(observation >= 0);
+    }
+}
+
+#[test]
+fn relative_price_move_handles_near_maximum_i128_reserves() {
+    let reserve = i128::MAX;
+    assert_eq!(
+        relative_price_move(reserve, reserve, reserve, reserve - 1).unwrap(),
+        0
+    );
+    assert_eq!(
+        relative_price_move(1, reserve, reserve, 1),
+        Err(crate::errors::PairError::Overflow)
+    );
 }
 
 // ============================================================================
@@ -366,11 +514,11 @@ fn test_large_trade_increases_fee() {
     let initial_fee = compute_fee_bps(&fee_state);
 
     // Simulate large trade with significant price impact
-    let price_delta = 5_000_000_000_000; // 0.05 * SCALE
-    let trade_size = 2_000_000;
-    let total_reserve = 10_000_000;
+    let relative_move = 5_000_000_000_000; // 0.05 * SCALE
+    let amount_in = 2_000_000;
+    let reserve_in = 10_000_000;
 
-    update_volatility(&env, &mut fee_state, price_delta, trade_size, total_reserve).unwrap();
+    update_volatility(&env, &mut fee_state, relative_move, amount_in, reserve_in).unwrap();
 
     let new_fee = compute_fee_bps(&fee_state);
 
@@ -383,13 +531,13 @@ fn test_multiple_trades_accumulate_volatility() {
     let env = Env::default();
     let mut fee_state = default_fee_state();
 
-    let price_delta = 1_000_000_000_000;
-    let trade_size = 1_000_000;
-    let total_reserve = 10_000_000;
+    let relative_move = 1_000_000_000_000;
+    let amount_in = 1_000_000;
+    let reserve_in = 10_000_000;
 
     // Execute multiple trades
     for _ in 0..5 {
-        update_volatility(&env, &mut fee_state, price_delta, trade_size, total_reserve).unwrap();
+        update_volatility(&env, &mut fee_state, relative_move, amount_in, reserve_in).unwrap();
     }
 
     let fee_after_trades = compute_fee_bps(&fee_state);

@@ -25,7 +25,9 @@ mod test;
 // also covers failure modes such as a keeper attempting to fill before the
 // target price is met.
 
-use dynamic_fee::{compute_fee_bps, DEFAULT_STALE_LEDGER_THRESHOLD};
+use dynamic_fee::{
+    compute_fee_bps, DEFAULT_RAMP_UP_MULTIPLIER, DEFAULT_STALE_LEDGER_THRESHOLD,
+};
 use errors::PairError;
 use events::PairEvents;
 use factory_client::FactoryClient;
@@ -213,7 +215,7 @@ impl Pair {
             baseline_fee_bps: 30,
             min_fee_bps: 10,
             max_fee_bps: 100,
-            ramp_up_multiplier: 2,
+            ramp_up_multiplier: DEFAULT_RAMP_UP_MULTIPLIER,
             cooldown_divisor: 2,
             last_fee_update: 0,
             decay_threshold_blocks: 100,
@@ -1214,49 +1216,29 @@ impl Pair {
         pair.block_timestamp_last = env.ledger().timestamp();
 
         // --- Update volatility tracking after reserves change ---
-        // Compute price delta as the absolute change in the price ratio.
-        // price_before = reserve_b_before / reserve_a_before (scaled)
-        // price_after  = reserve_b / reserve_a (scaled)
-        // price_delta  = |price_after - price_before| (scaled)
-        const SCALE: i128 = 100_000_000_000_000; // 1e14, matches dynamic_fee::SCALE
-
-        if reserve_a_before > 0 && reserve_b_before > 0 && pair.reserve_a > 0 && pair.reserve_b > 0
-        {
-            // price_before = (reserve_b_before * SCALE) / reserve_a_before
-            let price_before = reserve_b_before
-                .checked_mul(SCALE)
-                .and_then(|v| v.checked_div(reserve_a_before))
-                .unwrap_or(0);
-
-            // price_after = (reserve_b * SCALE) / reserve_a
-            let price_after = pair
-                .reserve_b
-                .checked_mul(SCALE)
-                .and_then(|v| v.checked_div(pair.reserve_a))
-                .unwrap_or(0);
-
-            // price_delta_abs = |price_after - price_before|
-            let price_delta_abs = if price_after > price_before {
-                price_after - price_before
-            } else {
-                price_before - price_after
-            };
-
-            // trade_size = total input amount (in terms of reserve A equivalent)
-            // For simplicity, use the larger of the two inputs
-            let trade_size = amount_a_in.max(amount_b_in);
-
-            // total_reserve = reserve_a + reserve_b (simple sum for size weighting)
-            let total_reserve = pair.reserve_a.saturating_add(pair.reserve_b);
-
-            // Update volatility (ignore errors to not break swaps on edge cases)
-            let _ = dynamic_fee::update_volatility(
+        let volatility_update = (|| {
+            let relative_price_move = math::relative_price_move(
+                reserve_a_before,
+                reserve_b_before,
+                pair.reserve_a,
+                pair.reserve_b,
+            )?;
+            let (amount_in, reserve_in) = math::max_input_fraction(
+                amount_a_in,
+                reserve_a_before,
+                amount_b_in,
+                reserve_b_before,
+            )?;
+            dynamic_fee::update_volatility(
                 env,
                 &mut fee_state,
-                price_delta_abs,
-                trade_size,
-                total_reserve,
-            );
+                relative_price_move,
+                amount_in,
+                reserve_in,
+            )
+        })();
+        if let Err(error) = volatility_update {
+            PairEvents::volatility_update_skipped(env, error as u32);
         }
 
         set_pair_state(env, &pair);

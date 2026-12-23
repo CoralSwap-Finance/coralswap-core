@@ -93,6 +93,19 @@ fn sync_event_emits_correct_topics_and_data() {
     assert_eq!(all.events().len(), 1, "expected exactly one sync event");
 }
 
+#[test]
+fn volatility_update_skipped_event_is_emitted() {
+    let env = Env::default();
+    let contract_id = env.register(EventStub, ());
+
+    env.as_contract(&contract_id, || {
+        PairEvents::volatility_update_skipped(&env, crate::errors::PairError::Overflow as u32);
+    });
+
+    let all = env.events().all();
+    assert_eq!(all.events().len(), 1, "expected exactly one skipped-update event");
+}
+
 // ---------------------------------------------------------------------------
 // reward_added
 // ---------------------------------------------------------------------------

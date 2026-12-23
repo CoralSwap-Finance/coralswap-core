@@ -1,5 +1,6 @@
 use crate::errors::PairError;
 use crate::fee_decay::apply_time_decay;
+use crate::math;
 use crate::storage::FeeState;
 use soroban_sdk::Env;
 
@@ -11,14 +12,15 @@ use soroban_sdk::Env;
 //!             min_fee_bps, max_fee_bps)
 //! ```
 //! where `SCALE_PER_BPS = SCALE / 10_000` and `vol_accumulator` is a
-//! size-weighted EMA of recent price observations (see [`update_volatility`]).
+//! size-weighted EMA of relative price moves (see [`update_volatility`]).
 //!
 //! ## Ramp-up
-//! Every trade updates `vol_accumulator` toward the latest size-weighted price
-//! observation. Sustained volume pushes the accumulator up, which ramps the fee
-//! toward `max_fee_bps`. The accumulator is capped at the level that produces
-//! `max_fee_bps` (see the cap in [`update_volatility`]), so a griefing spike
-//! cannot pin the fee at maximum forever.
+//! Each observation is `relative_price_move * amount_in / reserve_in`. For the
+//! default 10% EMA alpha and multiplier 1, the first fee increase is
+//! approximately `1_000 * relative_price_move * input_fraction` basis points,
+//! before integer rounding and the configured fee cap. The accumulator is
+//! capped at the level that produces `max_fee_bps`, so a griefing spike cannot
+//! pin the fee at maximum forever.
 //!
 //! ## Cooldown / time decay
 //! When the pool is idle (no trades), [`decay_stale_ema`] applies exponential
@@ -44,7 +46,13 @@ const SCALE: i128 = 100_000_000_000_000;
 /// Default value: 100 ledgers (~8.3 minutes at Stellar's ~5s/ledger cadence).
 pub const DEFAULT_STALE_LEDGER_THRESHOLD: u32 = 100;
 
-/// Updates the EMA volatility accumulator with a new price observation.
+/// Calibrated fee multiplier for relative moves weighted by input/reserve.
+///
+/// With the default 10% EMA alpha, this maps an initial observation to about
+/// `1_000 * relative_price_move * input_fraction` basis points.
+pub const DEFAULT_RAMP_UP_MULTIPLIER: u32 = 1;
+
+/// Updates the EMA volatility accumulator with a relative price observation.
 ///
 /// Uses size-weighted EMA so that large trades move the accumulator more than
 /// small (dust) trades, making fee manipulation expensive.
@@ -52,19 +60,28 @@ pub const DEFAULT_STALE_LEDGER_THRESHOLD: u32 = 100;
 /// # Math (all fixed-point with SCALE = 1e14)
 ///
 /// ```text
-/// weight      = trade_size * SCALE / total_reserve   (∈ [0, SCALE])
-/// observation = price_delta_abs * weight / SCALE
-/// new_accum   = (alpha * observation + (SCALE - alpha) * old_accum) / SCALE
+/// price                 = reserve_b / reserve_a
+/// relative_price_move   = |price_after - price_before|
+///                         / min(price_after, price_before) * SCALE
+/// weight                = amount_in * SCALE / reserve_in
+/// observation           = relative_price_move * weight / SCALE
+/// new_accum             = (alpha * observation + (SCALE - alpha) * old_accum) / SCALE
 /// ```
+///
+/// `relative_price_move` and `weight` are dimensionless values scaled by
+/// `SCALE`. The symmetric denominator makes the observation identical when
+/// token order is inverted. `amount_in` and `reserve_in` use the same token.
+/// The accumulator is capped at
+/// `(max_fee_bps - baseline_fee_bps) * (SCALE / 10_000) / ramp_up_multiplier`.
 pub fn update_volatility(
     env: &Env,
     fee_state: &mut FeeState,
-    price_delta_abs: i128,
-    trade_size: i128,
-    total_reserve: i128,
+    relative_price_move: i128,
+    amount_in: i128,
+    reserve_in: i128,
 ) -> Result<(), PairError> {
     // --- Input validation ---------------------------------------------------
-    if price_delta_abs < 0 || trade_size <= 0 || total_reserve <= 0 {
+    if relative_price_move < 0 || amount_in <= 0 || reserve_in <= 0 {
         return Err(PairError::InvalidInput);
     }
 
@@ -73,20 +90,10 @@ pub fn update_volatility(
         return Err(PairError::InvalidEmaAlpha);
     }
 
-    // --- Size-weighted observation ------------------------------------------
-    // weight = trade_size * SCALE / total_reserve
-    let weight = trade_size
-        .checked_mul(SCALE)
-        .ok_or(PairError::Overflow)?
-        .checked_div(total_reserve)
-        .ok_or(PairError::Overflow)?;
-
-    // observation = price_delta_abs * weight / SCALE
-    let observation = price_delta_abs
-        .checked_mul(weight)
-        .ok_or(PairError::Overflow)?
-        .checked_div(SCALE)
-        .ok_or(PairError::Overflow)?;
+    // --- Relative, input-token-weighted observation ------------------------
+    let weight = math::mul_div(amount_in, SCALE, reserve_in).ok_or(PairError::Overflow)?;
+    let observation =
+        math::mul_div(relative_price_move, weight, SCALE).ok_or(PairError::Overflow)?;
 
     // --- EMA update ---------------------------------------------------------
     // alpha_term = ema_alpha * observation
@@ -104,7 +111,8 @@ pub fn update_volatility(
         .ok_or(PairError::Overflow)?;
 
     // --- Cap accumulator to prevent unbounded growth -------------------------
-    // Compute the accumulator value that produces max_fee_bps and clamp to it.
+    // In relative-move units, this is the accumulator value that produces
+    // max_fee_bps under compute_fee_bps.
     // This ensures the dynamic fee can recover normally via time decay instead
     // of being pegged at maximum indefinitely after a griefing attack.
     if fee_state.ramp_up_multiplier > 0 {
@@ -182,7 +190,7 @@ mod tests {
             baseline_fee_bps: 30,
             min_fee_bps: 5,
             max_fee_bps: 100,
-            ramp_up_multiplier: 2,
+            ramp_up_multiplier: DEFAULT_RAMP_UP_MULTIPLIER,
             cooldown_divisor: 2,
             last_fee_update: 0,
             decay_threshold_blocks: 100,
@@ -190,22 +198,22 @@ mod tests {
         }
     }
 
-    // ------ Size weighting ---------------------------------------------------
+    // ------ Input-reserve weighting -----------------------------------------
 
     #[test]
     fn large_trade_produces_larger_update_than_small_trade() {
         let env = Env::default();
         let alpha = SCALE / 10; // 10 %
-        let total_reserve = 1_000_000;
-        let price_delta = 500;
+        let reserve_in = 1_000_000;
+        let relative_move = 500;
 
         // Small trade
         let mut state_small = default_fee_state(alpha);
-        update_volatility(&env, &mut state_small, price_delta, 1_000, total_reserve).unwrap();
+        update_volatility(&env, &mut state_small, relative_move, 1_000, reserve_in).unwrap();
 
         // Large trade (100× bigger)
         let mut state_large = default_fee_state(alpha);
-        update_volatility(&env, &mut state_large, price_delta, 100_000, total_reserve).unwrap();
+        update_volatility(&env, &mut state_large, relative_move, 100_000, reserve_in).unwrap();
 
         assert!(
             state_large.vol_accumulator > state_small.vol_accumulator,
@@ -221,9 +229,9 @@ mod tests {
     fn ema_smooths_observations_towards_steady_state() {
         let env = Env::default();
         let alpha = SCALE / 10; // 10 %
-        let total_reserve = 1_000_000;
-        let trade_size = 100_000; // 10 % of reserve
-        let price_delta = 1_000;
+        let reserve_in = 1_000_000;
+        let amount_in = 100_000; // 10 % of input reserve
+        let relative_move = 1_000;
         let mut state = default_fee_state(alpha);
 
         // Run 200 identical observations — accumulator must converge.
@@ -231,7 +239,7 @@ mod tests {
         // but integer rounding slows it, so we use 200 to be safe.
         let mut prev = 0i128;
         for _ in 0..200 {
-            update_volatility(&env, &mut state, price_delta, trade_size, total_reserve).unwrap();
+            update_volatility(&env, &mut state, relative_move, amount_in, reserve_in).unwrap();
             // Each step should move closer (or equal) to steady state.
             assert!(
                 state.vol_accumulator >= prev,
@@ -241,7 +249,7 @@ mod tests {
         }
 
         // Steady-state theoretical value:
-        //   observation = price_delta * (trade_size / total_reserve) = 1000 * 0.1 = 100
+        //   observation = relative_move * (amount_in / reserve_in) = 1000 * 0.1 = 100
         // EMA converges to observation = 100.
         // With SCALE = 1e14 the accumulator stores the value in unscaled i128 form.
         // Due to integer truncation in fixed-point division, the steady-state
@@ -259,9 +267,9 @@ mod tests {
     #[test]
     fn alpha_controls_responsiveness() {
         let env = Env::default();
-        let total_reserve = 1_000_000;
-        let trade_size = 100_000;
-        let price_delta = 1_000;
+        let reserve_in = 1_000_000;
+        let amount_in = 100_000;
+        let relative_move = 1_000;
 
         // Fast alpha (50 %)
         let mut fast = default_fee_state(SCALE / 2);
@@ -269,8 +277,8 @@ mod tests {
         let mut slow = default_fee_state(SCALE / 20);
 
         // After one observation, fast alpha should react more.
-        update_volatility(&env, &mut fast, price_delta, trade_size, total_reserve).unwrap();
-        update_volatility(&env, &mut slow, price_delta, trade_size, total_reserve).unwrap();
+        update_volatility(&env, &mut fast, relative_move, amount_in, reserve_in).unwrap();
+        update_volatility(&env, &mut slow, relative_move, amount_in, reserve_in).unwrap();
 
         assert!(
             fast.vol_accumulator > slow.vol_accumulator,
@@ -280,10 +288,10 @@ mod tests {
         );
     }
 
-    // ------ Zero price delta -------------------------------------------------
+    // ------ Zero relative move ----------------------------------------------
 
     #[test]
-    fn zero_price_delta_does_not_increase_volatility() {
+    fn zero_relative_move_does_not_increase_volatility() {
         let env = Env::default();
         let alpha = SCALE / 10;
         let mut state = default_fee_state(alpha);
@@ -318,17 +326,17 @@ mod tests {
     // ------ Overflow safety --------------------------------------------------
 
     #[test]
-    fn overflow_on_huge_price_delta_returns_error() {
+    fn overflow_on_huge_relative_move_returns_error() {
         let env = Env::default();
         let mut state = default_fee_state(SCALE / 10);
 
-        // price_delta near i128::MAX should overflow in checked_mul.
-        let result = update_volatility(&env, &mut state, i128::MAX / 2, i128::MAX / 2, 1);
+        // The huge fixed-point relative move should exceed the accumulator's range.
+        let result = update_volatility(&env, &mut state, i128::MAX / 2, 1, 1);
         assert_eq!(result, Err(PairError::Overflow));
     }
 
     #[test]
-    fn overflow_on_huge_trade_size_returns_error() {
+    fn overflow_on_huge_input_amount_returns_error() {
         let env = Env::default();
         let mut state = default_fee_state(SCALE / 10);
 
@@ -339,7 +347,7 @@ mod tests {
     // ------ Input validation -------------------------------------------------
 
     #[test]
-    fn negative_price_delta_returns_error() {
+    fn negative_relative_move_returns_error() {
         let env = Env::default();
         let mut state = default_fee_state(SCALE / 10);
 
@@ -348,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_trade_size_returns_error() {
+    fn zero_input_amount_returns_error() {
         let env = Env::default();
         let mut state = default_fee_state(SCALE / 10);
 
@@ -357,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_total_reserve_returns_error() {
+    fn zero_input_reserve_returns_error() {
         let env = Env::default();
         let mut state = default_fee_state(SCALE / 10);
 
@@ -476,7 +484,7 @@ mod tests {
 
         // Sustained volume ramps the fee to max (timestamp stays 0).
         for _ in 0..50 {
-            update_volatility(&env, &mut state, 10_000, 1_000_000, 1_000_000)
+            update_volatility(&env, &mut state, 10_000_000_000_000, 1_000_000, 1_000_000)
                 .unwrap();
         }
         assert_eq!(
