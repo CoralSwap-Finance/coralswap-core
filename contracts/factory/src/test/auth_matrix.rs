@@ -11,8 +11,9 @@
 //! | `set_fee_to`               | `(setter, fee_to, fee_bps)`                                   | the `fee_to_setter` |
 //! | `set_fee_to_setter`        | `(setter, new_setter)`                                        | the `fee_to_setter` |
 //! | `set_pair_fee`             | `(setter, pair, fee_bps)`                                     | the `fee_to_setter` |
-//! | `set_pair_lp_token_paused` | `(setter, pair, paused)`                                      | the `fee_to_setter` |
-//! | `set_pair_stale_threshold`  | `(setter, pair, threshold)`                                   | the `fee_to_setter` |
+//! | `set_pair_lp_token_paused` | `(setter, pair, paused)`                                      | setter may pause only |
+//! | `set_pair_lp_paused_by_governance` | `(signers, pair, paused)`                          | multisig quorum |
+//! | `set_pair_stale_threshold` | `(setter, pair, threshold)`                                   | the `fee_to_setter` |
 //! | `freeze_pair`              | `(signers, pair)`                                             | the `fee_to_setter` alone, or the signer quorum |
 //! | `unfreeze_pair`            | `(signers, pair)`                                             | the signer quorum only |
 //! | `deposit_protocol_fee`     | `(pair, token, amount)`                                       | the `pair`          |
@@ -28,16 +29,41 @@
 
 use coralswap_shared::auth_args;
 use coralswap_shared::test_support as auth;
-use soroban_sdk::testutils::Address as _;
-use soroban_sdk::{Address, BytesN, Env, Vec};
+use soroban_sdk::testutils::{Address as _, Events, MockAuth, MockAuthInvoke};
+use soroban_sdk::{
+    contract, contractimpl, symbol_short, Address, BytesN, Env, IntoVal, TryFromVal, Val, Vec,
+};
 
-use crate::{Factory, FactoryClient};
+use crate::{errors::FactoryError, Factory, FactoryClient};
+
+#[contract]
+pub struct MockPair;
+
+#[contractimpl]
+impl MockPair {
+    pub fn set_lp_token_paused(env: Env, paused: bool) {
+        env.storage().instance().set(&symbol_short!("paused"), &paused);
+    }
+
+    pub fn is_lp_token_paused(env: Env) -> bool {
+        env.storage().instance().get(&symbol_short!("paused")).unwrap_or(false)
+    }
+
+    pub fn set_stale_threshold(env: Env, threshold: u32) {
+        env.storage().instance().set(&symbol_short!("stale"), &threshold);
+    }
+
+    pub fn stale_threshold(env: Env) -> u32 {
+        env.storage().instance().get(&symbol_short!("stale")).unwrap_or(0)
+    }
+}
 
 struct Ctx {
     env: Env,
     factory: FactoryClient<'static>,
     factory_id: Address,
     setter: Address,
+    signers: Vec<Address>,
     stranger: Address,
     /// A stand-in for a deployed pair. `set_pair_fee` and
     /// `deposit_protocol_fee` only compare addresses, so the authorization
@@ -45,6 +71,34 @@ struct Ctx {
     pair: Address,
     token: Address,
     recipient: Address,
+}
+
+fn assert_factory_event(c: &Ctx, topic: soroban_sdk::Symbol, caller: &Address, value: Val) {
+    let topics = <Vec<Val>>::try_from_val(&c.env, &(topic, c.pair.clone())).unwrap();
+    let data = (caller.clone(), value).into_val(&c.env);
+    let mut expected = Vec::<(Address, Vec<Val>, Val)>::new(&c.env);
+    expected.push_back((c.factory_id.clone(), topics, data));
+    assert_eq!(c.env.events().all().filter_by_contract(&c.factory_id), expected);
+}
+
+fn allow_governance_signers(c: &Ctx, signers: &Vec<Address>, paused: bool) {
+    let args = auth_args!(&c.env, signers.clone(), c.pair.clone(), paused);
+    let signers = signers.iter().collect::<std::vec::Vec<_>>();
+    let invokes = signers
+        .iter()
+        .map(|_| MockAuthInvoke {
+            contract: &c.factory_id,
+            fn_name: "set_pair_lp_paused_by_governance",
+            args: args.clone(),
+            sub_invokes: &[],
+        })
+        .collect::<std::vec::Vec<_>>();
+    let auths = signers
+        .iter()
+        .zip(invokes.iter())
+        .map(|(address, invoke)| MockAuth { address, invoke })
+        .collect::<std::vec::Vec<_>>();
+    c.env.mock_auths(&auths);
 }
 
 impl Ctx {
@@ -55,17 +109,20 @@ impl Ctx {
 
         let factory_id = env.register(Factory, ());
         let setter = Address::generate(&env);
-        let signers = Vec::from_array(&env, [Address::generate(&env)]);
+        let signers = Vec::from_array(
+            &env,
+            [setter.clone(), Address::generate(&env), Address::generate(&env)],
+        );
         let empty_wasm = BytesN::from_array(&env, &[0u8; 32]);
         let stranger = Address::generate(&env);
-        let pair = Address::generate(&env);
+        let pair = env.register(MockPair, ());
         let token = Address::generate(&env);
         let recipient = Address::generate(&env);
 
         let factory = FactoryClient::new(&env, &factory_id);
         factory.initialize(&signers, &empty_wasm, &empty_wasm, &empty_wasm, &setter);
 
-        Self { env, factory, factory_id, setter, stranger, pair, token, recipient }
+        Self { env, factory, factory_id, setter, signers, stranger, pair, token, recipient }
     }
 
     /// Sets `fee_to` through a scoped authorization, so fee-dependent entry
@@ -155,7 +212,7 @@ fn set_pair_fee_is_authorized_by_the_setter() {
 #[test]
 fn set_fee_to_setter_is_authorized_by_the_current_setter() {
     let c = Ctx::new();
-    let next = Address::generate(&c.env);
+    let next = c.signers.get(1).unwrap();
 
     auth::allow(
         &c.env,
@@ -255,6 +312,114 @@ fn set_pair_lp_token_paused_rejects_a_stranger() {
 }
 
 #[test]
+fn pair_configuration_relays_reject_non_pairs() {
+    let c = Ctx::new();
+
+    auth::allow(
+        &c.env,
+        &c.setter,
+        &c.factory_id,
+        "set_pair_lp_token_paused",
+        auth_args!(&c.env, c.setter.clone(), c.pair.clone(), true),
+    );
+    assert_eq!(
+        c.factory.try_set_pair_lp_token_paused(&c.setter, &c.pair, &true),
+        Err(Ok(FactoryError::PairNotFound))
+    );
+
+    auth::allow(
+        &c.env,
+        &c.setter,
+        &c.factory_id,
+        "set_pair_stale_threshold",
+        auth_args!(&c.env, c.setter.clone(), c.pair.clone(), 500u32),
+    );
+    assert_eq!(
+        c.factory.try_set_pair_stale_threshold(&c.setter, &c.pair, &500),
+        Err(Ok(FactoryError::PairNotFound))
+    );
+}
+
+#[test]
+fn lp_pause_requires_multisig_to_unpause_and_emits_events() {
+    let c = Ctx::new();
+    c.env.as_contract(&c.factory_id, || crate::storage::set_is_pair(&c.env, &c.pair, true));
+    let pair = MockPairClient::new(&c.env, &c.pair);
+
+    auth::allow(
+        &c.env,
+        &c.setter,
+        &c.factory_id,
+        "set_pair_lp_token_paused",
+        auth_args!(&c.env, c.setter.clone(), c.pair.clone(), true),
+    );
+    c.factory.set_pair_lp_token_paused(&c.setter, &c.pair, &true);
+    assert_factory_event(&c, symbol_short!("lp_pause"), &c.setter, true.into_val(&c.env));
+    assert!(pair.is_lp_token_paused());
+
+    auth::allow(
+        &c.env,
+        &c.setter,
+        &c.factory_id,
+        "set_pair_lp_token_paused",
+        auth_args!(&c.env, c.setter.clone(), c.pair.clone(), false),
+    );
+    assert_eq!(
+        c.factory.try_set_pair_lp_token_paused(&c.setter, &c.pair, &false),
+        Err(Ok(FactoryError::Unauthorized))
+    );
+    assert!(pair.is_lp_token_paused());
+
+    let quorum = Vec::from_array(&c.env, [c.signers.get(0).unwrap(), c.signers.get(1).unwrap()]);
+    allow_governance_signers(&c, &quorum, false);
+    c.factory.set_pair_lp_paused_by_governance(&quorum, &c.pair, &false);
+    assert_factory_event(
+        &c,
+        symbol_short!("lp_pause"),
+        &quorum.get(0).unwrap(),
+        false.into_val(&c.env),
+    );
+    assert!(!pair.is_lp_token_paused());
+}
+
+#[test]
+fn stale_threshold_relay_checks_pair_and_emits_event_payload() {
+    let c = Ctx::new();
+    c.env.as_contract(&c.factory_id, || crate::storage::set_is_pair(&c.env, &c.pair, true));
+    let pair = MockPairClient::new(&c.env, &c.pair);
+
+    auth::allow(
+        &c.env,
+        &c.setter,
+        &c.factory_id,
+        "set_pair_stale_threshold",
+        auth_args!(&c.env, c.setter.clone(), c.pair.clone(), 500u32),
+    );
+    c.factory.set_pair_stale_threshold(&c.setter, &c.pair, &500);
+
+    assert_factory_event(&c, symbol_short!("stale_th"), &c.setter, 500u32.into_val(&c.env));
+    assert_eq!(pair.stale_threshold(), 500);
+}
+
+#[test]
+fn one_signer_cannot_unpause_an_lp_token_through_the_governance_relay() {
+    let c = Ctx::new();
+    let signers = Vec::from_array(&c.env, [c.signers.get(0).unwrap()]);
+
+    auth::allow(
+        &c.env,
+        &c.signers.get(0).unwrap(),
+        &c.factory_id,
+        "set_pair_lp_paused_by_governance",
+        auth_args!(&c.env, signers.clone(), c.pair.clone(), false),
+    );
+    assert_eq!(
+        c.factory.try_set_pair_lp_paused_by_governance(&signers, &c.pair, &false),
+        Err(Ok(FactoryError::InsufficientSignatures))
+    );
+}
+
+#[test]
 fn set_pair_stale_threshold_rejects_a_stranger() {
     let c = Ctx::new();
 
@@ -321,6 +486,10 @@ fn every_gated_entry_point_fails_with_no_authorization_at_all() {
     assert!(c.factory.try_set_pair_fee(&c.setter, &c.pair, &30).is_err());
     assert!(c.factory.try_set_pair_lp_token_paused(&c.setter, &c.pair, &true).is_err());
     assert!(c.factory.try_set_pair_stale_threshold(&c.setter, &c.pair, &500u32).is_err());
+    assert!(c
+        .factory
+        .try_set_pair_lp_paused_by_governance(&Vec::new(&c.env), &c.pair, &false)
+        .is_err());
     assert!(c.factory.try_set_fee_to_setter(&c.setter, &c.stranger).is_err());
     assert!(c.factory.try_deposit_protocol_fee(&c.pair, &c.token, &1_000i128).is_err());
 

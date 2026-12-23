@@ -30,6 +30,13 @@ mod factory_tests {
         assert_eq!(env.events().all(), out);
     }
 
+    fn assert_factory_event(env: &Env, factory: &Address, topics: Val, data: Val) {
+        let expected_topics = <Vec<Val>>::try_from_val(env, &topics).unwrap();
+        let mut expected = Vec::<(Address, Vec<Val>, Val)>::new(env);
+        expected.push_back((factory.clone(), expected_topics, data));
+        assert_eq!(env.events().all().filter_by_contract(factory), expected);
+    }
+
     fn load_wasm(file_name: &str) -> std::vec::Vec<u8> {
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
         let candidates = [
@@ -64,7 +71,7 @@ mod factory_tests {
         let signer_1 = Address::generate(&env);
         let signer_2 = Address::generate(&env);
         let signer_3 = Address::generate(&env);
-        let fee_to_setter = Address::generate(&env);
+        let fee_to_setter = signer_1.clone();
 
         // Upload real WASM so deployer().deploy() produces working contracts.
         let pair_wasm = load_wasm("coralswap_pair.wasm");
@@ -1510,7 +1517,7 @@ mod factory_tests {
 
     #[test]
     fn test_set_pair_lp_token_paused_updates_pair_state_and_enforces_auth() {
-        let (env, client, token_a, token_b, factory_address, fee_to_setter, _) = setup_env();
+        let (env, client, token_a, token_b, factory_address, fee_to_setter, signers) = setup_env();
         let pair_addr = client.create_pair(&token_a, &token_b);
         let pair_client = PairClient::new(&env, &pair_addr);
 
@@ -1524,6 +1531,12 @@ mod factory_tests {
             auth_args!(&env, fee_to_setter.clone(), pair_addr.clone(), true),
         );
         client.set_pair_lp_token_paused(&fee_to_setter, &pair_addr, &true);
+        assert_factory_event(
+            &env,
+            &factory_address,
+            (symbol_short!("lp_pause"), pair_addr.clone()).into_val(&env),
+            (fee_to_setter.clone(), true).into_val(&env),
+        );
         auth::assert_authorized(
             &env,
             &fee_to_setter,
@@ -1533,6 +1546,8 @@ mod factory_tests {
         );
         assert!(pair_client.is_lp_token_paused());
 
+        // The setter may pause, but only the signer quorum may restore LP
+        // transfers and exits.
         auth::allow(
             &env,
             &fee_to_setter,
@@ -1540,13 +1555,20 @@ mod factory_tests {
             "set_pair_lp_token_paused",
             auth_args!(&env, fee_to_setter.clone(), pair_addr.clone(), false),
         );
-        client.set_pair_lp_token_paused(&fee_to_setter, &pair_addr, &false);
-        auth::assert_authorized(
+        assert_eq!(
+            client.try_set_pair_lp_token_paused(&fee_to_setter, &pair_addr, &false),
+            Err(Ok(FactoryError::Unauthorized))
+        );
+        assert!(pair_client.is_lp_token_paused());
+
+        let quorum = Vec::from_array(&env, [signers.get(0).unwrap(), signers.get(1).unwrap()]);
+        env.mock_all_auths();
+        client.set_pair_lp_paused_by_governance(&quorum, &pair_addr, &false);
+        assert_factory_event(
             &env,
-            &fee_to_setter,
             &factory_address,
-            "set_pair_lp_token_paused",
-            auth_args!(&env, fee_to_setter.clone(), pair_addr.clone(), false),
+            (symbol_short!("lp_pause"), pair_addr.clone()).into_val(&env),
+            (quorum.get(0).unwrap(), false).into_val(&env),
         );
         assert!(!pair_client.is_lp_token_paused());
 
@@ -1563,6 +1585,7 @@ mod factory_tests {
 
         auth::allow_nothing(&env);
         assert!(client.try_set_pair_lp_token_paused(&fee_to_setter, &pair_addr, &true).is_err());
+        assert!(client.try_set_pair_lp_paused_by_governance(&quorum, &pair_addr, &false).is_err());
     }
 
     #[test]
@@ -1578,6 +1601,12 @@ mod factory_tests {
             auth_args!(&env, fee_to_setter.clone(), pair_addr.clone(), 500u32),
         );
         client.set_pair_stale_threshold(&fee_to_setter, &pair_addr, &500u32);
+        assert_factory_event(
+            &env,
+            &factory_address,
+            (symbol_short!("stale_th"), pair_addr.clone()).into_val(&env),
+            (fee_to_setter.clone(), 500u32).into_val(&env),
+        );
         auth::assert_authorized(
             &env,
             &fee_to_setter,
