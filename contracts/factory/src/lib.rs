@@ -213,6 +213,13 @@ impl Factory {
         Ok(pair_address)
     }
 
+    /// Returns the pair for `(token_a, token_b)`, or `None` if none was created.
+    ///
+    /// # Symmetry (issue #323)
+    /// Argument order does not matter: `get_pair(a, b) == get_pair(b, a)`.
+    /// [`Factory::create_pair`] stores the pair under both orders, only after
+    /// the pair initialized successfully, and the address always equals
+    /// [`Factory::get_pair_address`] for either order.
     pub fn get_pair(env: Env, token_a: Address, token_b: Address) -> Option<Address> {
         storage::get_pair(&env, token_a, token_b)
     }
@@ -276,6 +283,12 @@ impl Factory {
 
     /// Returns a paginated slice of pair addresses in exact storage creation order (FIFO).
     ///
+    /// Each pair appears exactly once, although `create_pair` indexes it under
+    /// both token orders: the list is appended once per successful creation and
+    /// is not sorted by address or by the argument order the pair was created
+    /// with. Failed creations do not touch it. Locked by
+    /// `test::pair_registry` (issue #323).
+    ///
     /// # Ordering & Pagination Contract (issue #387)
     /// Pairs are appended to internal storage (`PairList`) sequentially as they are
     /// created and are NEVER reordered or removed. This guarantees stable, deterministic
@@ -300,7 +313,9 @@ impl Factory {
         let total = pair_list.len();
 
         let start = offset;
-        let end = (offset + limit).min(total);
+        // Saturating: an offset near `u32::MAX` is past the end, so it returns
+        // an empty page instead of trapping on overflow (issue #323).
+        let end = offset.saturating_add(limit).min(total);
         if start < total {
             for i in start..end {
                 result.push_back(pair_list.get(i).unwrap());
