@@ -74,16 +74,16 @@ const MIN_SEED_PRODUCT: i128 = 4_000_000;
 /// Large enough to fund every deposit in a single pool's case list.
 const USER_FUNDS: i128 = 1_000_000_000_000_000_000;
 
-struct Pool<'a> {
-    router: RouterClient<'a>,
-    pair: PairClient<'a>,
-    lp: LpTokenClient<'a>,
-    token_a: Address,
-    token_b: Address,
-    user: Address,
+pub(super) struct Pool<'a> {
+    pub(super) router: RouterClient<'a>,
+    pub(super) pair: PairClient<'a>,
+    pub(super) lp: LpTokenClient<'a>,
+    pub(super) token_a: Address,
+    pub(super) token_b: Address,
+    pub(super) user: Address,
 }
 
-fn setup_pool<'a>(reserve_a: i128, reserve_b: i128) -> Pool<'a> {
+pub(super) fn setup_pool<'a>(reserve_a: i128, reserve_b: i128) -> Pool<'a> {
     // One pool runs many invocations; skip the per-test JSON snapshot.
     let env = Env::new_with_config(EnvTestConfig { capture_snapshot_at_drop: false });
     env.mock_all_auths_allowing_non_root_auth();
@@ -173,6 +173,7 @@ fn execute(
         &mins.1,
         &pool.user,
         &u64::MAX,
+        &None,
         &None,
     ) {
         Ok(Ok(out)) => Ok(out),

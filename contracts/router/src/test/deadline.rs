@@ -63,8 +63,8 @@ fn test_ledger_deadline_expired_rejected_on_every_entry_point() {
         EXPIRED
     );
     assert_eq!(code!(r.try_swap_tokens_for_exact_tokens(&0, &0, &path, &to, &ts, &stale)), EXPIRED);
-    assert_eq!(code!(r.try_add_liquidity(&a, &b, &0, &0, &0, &0, &to, &ts, &stale)), EXPIRED);
-    assert_eq!(code!(r.try_remove_liquidity(&a, &b, &0, &0, &0, &to, &ts, &stale)), EXPIRED);
+    assert_eq!(code!(r.try_add_liquidity(&a, &b, &0, &0, &0, &0, &to, &ts, &stale, &None)), EXPIRED);
+    assert_eq!(code!(r.try_remove_liquidity(&a, &b, &0, &0, &0, &to, &ts, &stale, &None)), EXPIRED);
 }
 
 #[test]
@@ -87,8 +87,8 @@ fn test_ledger_deadline_boundary_is_inclusive() {
         code!(r.try_swap_tokens_for_exact_tokens(&0, &0, &path, &to, &ts, &now)),
         ZERO_AMOUNT
     );
-    assert_eq!(code!(r.try_add_liquidity(&a, &b, &0, &0, &0, &0, &to, &ts, &now)), ZERO_AMOUNT);
-    assert_eq!(code!(r.try_remove_liquidity(&a, &b, &0, &0, &0, &to, &ts, &now)), ZERO_AMOUNT);
+    assert_eq!(code!(r.try_add_liquidity(&a, &b, &0, &0, &0, &0, &to, &ts, &now, &None)), ZERO_AMOUNT);
+    assert_eq!(code!(r.try_remove_liquidity(&a, &b, &0, &0, &0, &to, &ts, &now, &None)), ZERO_AMOUNT);
 }
 
 #[test]
@@ -104,11 +104,11 @@ fn test_no_ledger_deadline_keeps_previous_behaviour() {
             ZERO_AMOUNT
         );
         assert_eq!(
-            code!(r.try_add_liquidity(&a, &b, &0, &0, &0, &0, &to, &ts, &none_like)),
+            code!(r.try_add_liquidity(&a, &b, &0, &0, &0, &0, &to, &ts, &none_like, &None)),
             ZERO_AMOUNT
         );
         assert_eq!(
-            code!(r.try_remove_liquidity(&a, &b, &0, &0, &0, &to, &ts, &none_like)),
+            code!(r.try_remove_liquidity(&a, &b, &0, &0, &0, &to, &ts, &none_like, &None)),
             ZERO_AMOUNT
         );
     }
