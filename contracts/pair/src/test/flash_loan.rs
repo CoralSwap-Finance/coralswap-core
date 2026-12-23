@@ -1,11 +1,12 @@
 #![cfg(test)]
 
 use coralswap_malicious_flash_receiver::MaliciousFlashReceiver;
-use coralswap_mock_flash_receiver::MockFlashReceiver;
+use coralswap_mock_flash_receiver::{MockFlashReceiver, MockFlashReceiverClient};
 
 use crate::{errors::PairError, Pair, PairClient};
 use soroban_sdk::token::{StellarAssetClient, TokenClient};
-use soroban_sdk::{testutils::Address as _, Address, Bytes, Env};
+use soroban_sdk::xdr::{FromXdr, ToXdr};
+use soroban_sdk::{testutils::Address as _, Address, Bytes, Env, Symbol};
 
 fn create_token_contract<'a>(
     e: &Env,
@@ -383,5 +384,213 @@ fn compute_flash_fee_rejects_fee_above_100_percent() {
     assert_eq!(
         crate::flash_loan::compute_flash_fee(1_000, 10_001),
         Err(PairError::FlashLoanFeeTooHigh)
+    );
+}
+
+// ============================================================================
+// Payload boundary sizes (issue #326)
+// ============================================================================
+//
+// Documented behaviour, pinned by the tests below:
+//
+// * `data` is an opaque byte string. The pair never parses it; it only checks
+//   its length, in BYTES (not characters), before anything else happens.
+// * `data.len() <= MAX_PAYLOAD_SIZE` (256) is accepted, including the empty
+//   payload. The callback receives exactly the bytes that were passed.
+// * `data.len() > MAX_PAYLOAD_SIZE` fails with `FlashPayloadTooLarge`, before
+//   any token moves and before the callback runs.
+// * A failing callback fails the whole loan with `FlashCallbackFailed` at every
+//   payload size, and leaves reserves untouched.
+
+const MAX_PAYLOAD: usize = 256;
+const LOAN: i128 = 10_000;
+
+/// Borrows `LOAN` of token A with `payload`, using a receiver that repays
+/// whatever the payload is. Returns the setup, the receiver client and the
+/// result of the loan.
+fn borrow_with_payload<'a>(
+    payload: &[u8],
+) -> (Setup<'a>, MockFlashReceiverClient<'a>, Result<(), PairError>, i128) {
+    let setup = Setup::new();
+    setup.fund_pool(1_000_000);
+    let receiver = MockFlashReceiverClient::new(&setup.env, &setup.honest_receiver);
+    receiver.set_repay_any(&true);
+
+    let fee = crate::flash_loan::compute_flash_fee(LOAN, 30).unwrap();
+    setup.token_a_admin.mint(&setup.honest_receiver, &fee);
+
+    let data = Bytes::from_slice(&setup.env, payload);
+    let result = match setup.pair_client.try_flash_loan(&setup.honest_receiver, &LOAN, &0, &data) {
+        Ok(Ok(())) => Ok(()),
+        Err(Ok(e)) => Err(e),
+        other => panic!("unexpected flash_loan outcome: {:?}", other),
+    };
+    (setup, receiver, result, fee)
+}
+
+fn assert_loan_accepted(payload: &[u8]) {
+    let (setup, receiver, result, fee) = borrow_with_payload(payload);
+    assert_eq!(result, Ok(()), "a {}-byte payload must be accepted", payload.len());
+    assert_eq!(receiver.calls(), 1, "the callback must run exactly once");
+    assert_eq!(
+        receiver.last_data(),
+        Some(Bytes::from_slice(&setup.env, payload)),
+        "the callback must receive the payload byte for byte"
+    );
+    let (res_a, res_b, _) = setup.pair_client.get_reserves();
+    assert_eq!(res_a, 1_000_000 + fee, "the fee is credited to the pool");
+    assert_eq!(res_b, 1_000_000);
+}
+
+fn assert_loan_rejected_as_too_large(payload: &[u8]) {
+    let (setup, receiver, result, _) = borrow_with_payload(payload);
+    assert_eq!(
+        result,
+        Err(PairError::FlashPayloadTooLarge),
+        "a {}-byte payload must be rejected",
+        payload.len()
+    );
+    assert_eq!(receiver.calls(), 0, "the callback must not run for a rejected payload");
+    let (res_a, res_b, _) = setup.pair_client.get_reserves();
+    assert_eq!((res_a, res_b), (1_000_000, 1_000_000), "reserves must be untouched");
+}
+
+#[test]
+fn flash_payload_empty_is_accepted_and_reaches_callback() {
+    assert_loan_accepted(&[]);
+}
+
+#[test]
+fn flash_payload_one_byte_is_accepted() {
+    assert_loan_accepted(&[0x01]);
+}
+
+#[test]
+fn flash_payload_one_below_max_is_accepted() {
+    assert_loan_accepted(&[0xAB; MAX_PAYLOAD - 1]);
+}
+
+#[test]
+fn flash_payload_exactly_max_is_accepted() {
+    assert_loan_accepted(&[0xCD; MAX_PAYLOAD]);
+}
+
+#[test]
+fn flash_payload_one_over_max_is_rejected() {
+    assert_loan_rejected_as_too_large(&[0xEF; MAX_PAYLOAD + 1]);
+}
+
+#[test]
+fn flash_payload_far_over_max_is_rejected() {
+    assert_loan_rejected_as_too_large(&[0x11; 4096]);
+}
+
+#[test]
+fn flash_payload_limit_counts_bytes_not_characters() {
+    // "é" is 2 bytes: 128 of them are exactly 256 bytes (accepted) ...
+    assert_loan_accepted("é".repeat(128).as_bytes());
+    // ... and one more ASCII character makes it 257 bytes (rejected), although
+    // that is only 129 characters.
+    let mut over = "é".repeat(128);
+    over.push('a');
+    assert_loan_rejected_as_too_large(over.as_bytes());
+}
+
+#[test]
+fn flash_payload_multibyte_unicode_is_delivered_unchanged() {
+    // 4-byte emoji, CJK (3 bytes) and a combining mark in one payload.
+    let text = "flash 🚀 借入 e\u{301}";
+    assert!(text.len() > text.chars().count(), "the sample must be multi-byte");
+    assert_loan_accepted(text.as_bytes());
+
+    // 64 four-byte emoji = 256 bytes is the limit; 65 of them is 260 bytes even
+    // though it is only 65 characters, far below 256.
+    assert_loan_accepted("🚀".repeat(64).as_bytes());
+    assert_loan_rejected_as_too_large("🚀".repeat(65).as_bytes());
+}
+
+#[test]
+fn flash_payload_valid_xdr_is_delivered_unchanged_and_decodable() {
+    let setup = Setup::new();
+    setup.fund_pool(1_000_000);
+    let receiver = MockFlashReceiverClient::new(&setup.env, &setup.honest_receiver);
+    receiver.set_repay_any(&true);
+    let fee = crate::flash_loan::compute_flash_fee(LOAN, 30).unwrap();
+    setup.token_a_admin.mint(&setup.honest_receiver, &fee);
+
+    let encoded: Bytes = (Symbol::new(&setup.env, "rebalance"), 42u64).to_xdr(&setup.env);
+    assert!(encoded.len() <= MAX_PAYLOAD as u32);
+    setup.pair_client.flash_loan(&setup.honest_receiver, &LOAN, &0, &encoded);
+
+    let seen = receiver.last_data().expect("the callback must have run");
+    assert_eq!(seen, encoded);
+    // What the callback saw is still decodable by the receiver.
+    let decoded = <(Symbol, u64)>::from_xdr(&setup.env, &seen).unwrap();
+    assert_eq!(decoded, (Symbol::new(&setup.env, "rebalance"), 42u64));
+}
+
+#[test]
+fn flash_payload_arbitrary_non_xdr_bytes_are_not_interpreted() {
+    // Bytes that are not valid XDR (and not valid UTF-8) must neither be
+    // rejected nor parsed by the pair; the receiver gets them verbatim.
+    let junk: [u8; 64] = core::array::from_fn(|i| 0xFF - (i as u8 % 7));
+    assert!(core::str::from_utf8(&junk).is_err());
+    assert_loan_accepted(&junk);
+}
+
+#[test]
+fn flash_payload_failing_callback_propagates_at_every_boundary() {
+    for size in [0usize, 1, MAX_PAYLOAD - 1, MAX_PAYLOAD] {
+        let setup = Setup::new();
+        setup.fund_pool(1_000_000);
+        let receiver = MockFlashReceiverClient::new(&setup.env, &setup.honest_receiver);
+        receiver.set_fail(&true);
+
+        let data = Bytes::from_slice(&setup.env, &std::vec![0x5Au8; size]);
+        let result = setup.pair_client.try_flash_loan(&setup.honest_receiver, &LOAN, &0, &data);
+        assert_eq!(
+            result,
+            Err(Ok(PairError::FlashCallbackFailed)),
+            "a failing callback must fail a {}-byte loan",
+            size
+        );
+        let (res_a, res_b, _) = setup.pair_client.get_reserves();
+        assert_eq!((res_a, res_b), (1_000_000, 1_000_000), "size {}: reserves untouched", size);
+    }
+}
+
+#[test]
+fn flash_payload_exactly_max_with_zero_amount_is_a_noop_without_callback() {
+    let setup = Setup::new();
+    setup.fund_pool(100_000);
+    let receiver = MockFlashReceiverClient::new(&setup.env, &setup.honest_receiver);
+    let data = Bytes::from_slice(&setup.env, &[0x77u8; MAX_PAYLOAD]);
+    assert_eq!(
+        setup.pair_client.try_flash_loan(&setup.honest_receiver, &0, &0, &data),
+        Ok(Ok(()))
+    );
+    assert_eq!(receiver.calls(), 0, "a zero-amount loan never invokes the callback");
+}
+
+#[test]
+fn flash_payload_rejection_does_not_take_the_reentrancy_lock() {
+    // An oversize payload is refused before the guard is taken, so the next
+    // loan with a valid payload works.
+    let setup = Setup::new();
+    setup.fund_pool(1_000_000);
+    let receiver = MockFlashReceiverClient::new(&setup.env, &setup.honest_receiver);
+    receiver.set_repay_any(&true);
+    let fee = crate::flash_loan::compute_flash_fee(LOAN, 30).unwrap();
+    setup.token_a_admin.mint(&setup.honest_receiver, &fee);
+
+    let big = Bytes::from_slice(&setup.env, &[0u8; MAX_PAYLOAD + 1]);
+    assert_eq!(
+        setup.pair_client.try_flash_loan(&setup.honest_receiver, &LOAN, &0, &big),
+        Err(Ok(PairError::FlashPayloadTooLarge))
+    );
+    let ok = Bytes::from_slice(&setup.env, &[0u8; MAX_PAYLOAD]);
+    assert_eq!(
+        setup.pair_client.try_flash_loan(&setup.honest_receiver, &LOAN, &0, &ok),
+        Ok(Ok(()))
     );
 }
