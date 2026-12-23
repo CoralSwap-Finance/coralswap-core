@@ -11,13 +11,14 @@ mod storage;
 #[cfg(test)]
 mod test;
 
+
 #[cfg(test)]
 mod limit_order_integration;
 
 use errors::RouterError;
 use events::RouterEvents;
 use helpers::{
-    compute_optimal_amounts, get_amount_in, get_amount_out, get_pair_address,
+    check_reserve_deviation, compute_optimal_amounts, get_amount_in, get_amount_out, get_pair_address,
     get_pair_reserves_and_fee, get_path_amounts_out, get_path_minimums, get_path_price_impact_bps,
     sort_tokens, FactoryClient, PairClient,
 };
@@ -503,6 +504,12 @@ impl Router {
     /// * `deadline` - Unix timestamp after which the transaction will revert
     /// * `deadline_ledger` - Optional ledger sequence after which the transaction will
     ///   revert; `None` disables the ledger bound (see `check_deadline`)
+    /// * `max_deviation_bps` - Optional cap on how far the pool's price at
+    ///   execution may be from the price implied by `amount_a_desired` /
+    ///   `amount_b_desired`, in basis points of the quoted price. Reverts with
+    ///   `ReserveDeviationExceeded` when exceeded; `None` applies no limit
+    ///   (see `helpers::check_reserve_deviation`)
+    #[allow(clippy::too_many_arguments)]
     pub fn add_liquidity(
         env: Env,
         token_a: Address,
@@ -514,6 +521,7 @@ impl Router {
         to: Address,
         deadline: u64,
         deadline_ledger: Option<u32>,
+        max_deviation_bps: Option<u32>,
     ) -> Result<(i128, i128, i128), RouterError> {
         check_deadline(&env, deadline, deadline_ledger)?;
 
@@ -549,6 +557,16 @@ impl Router {
         // Reserves are returned as (reserve_0, reserve_1) matching (token_0, token_1)
         let pair_client = PairClient::new(&env, &pair_address);
         let (reserve_0, reserve_1, _) = pair_client.get_reserves();
+
+        // Stale-quote guard: the price the desired amounts were computed at must
+        // still be the pool's price, within the caller's tolerance (issue #328).
+        check_reserve_deviation(
+            reserve_0,
+            reserve_1,
+            amount_0_desired,
+            amount_1_desired,
+            max_deviation_bps,
+        )?;
 
         // Calculate optimal deposit amounts preserving pool ratio
         let (amount_0, amount_1) = compute_optimal_amounts(
@@ -774,6 +792,10 @@ impl Router {
     /// * `deadline` - Unix timestamp after which the transaction will revert
     /// * `deadline_ledger` - Optional ledger sequence after which the transaction will
     ///   revert; `None` disables the ledger bound (see `check_deadline`)
+    /// * `max_deviation_bps` - Optional cap on how far the pool's price at
+    ///   execution may be from the price implied by `amount_a_min` /
+    ///   `amount_b_min`, in basis points of the quoted price. With a limit set
+    ///   both minimums must be positive. `None` applies no limit
     pub fn remove_liquidity(
         env: Env,
         token_a: Address,
@@ -784,6 +806,7 @@ impl Router {
         to: Address,
         deadline: u64,
         deadline_ledger: Option<u32>,
+        max_deviation_bps: Option<u32>,
     ) -> Result<(i128, i128), RouterError> {
         check_deadline(&env, deadline, deadline_ledger)?;
 
@@ -812,6 +835,19 @@ impl Router {
 
         // Get pair contract client
         let pair_client = PairClient::new(&env, &pair_address);
+
+        // Stale-quote guard against the reserves as they are right now, before
+        // any LP moves (issue #328).
+        if max_deviation_bps.is_some() {
+            let (reserve_0, reserve_1, _) = pair_client.get_reserves();
+            check_reserve_deviation(
+                reserve_0,
+                reserve_1,
+                amount_0_min,
+                amount_1_min,
+                max_deviation_bps,
+            )?;
+        }
 
         // The user must provide authorization for the Router to transfer LP tokens
         to.require_auth();

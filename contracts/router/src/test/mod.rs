@@ -235,6 +235,7 @@ pub trait RouterInterface {
         to: Address,
         deadline: u64,
         deadline_ledger: Option<u32>,
+        max_deviation_bps: Option<u32>,
     ) -> (i128, i128, i128);
     fn remove_liquidity(
         env: Env,
@@ -246,6 +247,7 @@ pub trait RouterInterface {
         to: Address,
         deadline: u64,
         deadline_ledger: Option<u32>,
+        max_deviation_bps: Option<u32>,
     ) -> (i128, i128);
     fn commit_swap(env: Env, sender: Address, hash: BytesN<32>);
     fn reveal_swap(
@@ -262,6 +264,7 @@ pub trait RouterInterface {
 
 mod add_liquidity_boundary;
 mod deadline;
+mod deviation;
 mod helpers_test;
 mod price_impact;
 

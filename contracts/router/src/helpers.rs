@@ -1,5 +1,6 @@
 use crate::errors::RouterError;
 use coralswap_shared::{quote_input_amount, quote_output_amount, QuoteError, BPS_DENOMINATOR};
+use ethnum::U256;
 use soroban_sdk::{contractclient, Address, Env, Vec};
 
 #[contractclient(name = "FactoryClient")]
@@ -96,6 +97,53 @@ pub fn quote(amount_a: i128, reserve_a: i128, reserve_b: i128) -> Result<i128, R
 
 /// Sorts token addresses into canonical lexicographic order.
 #[allow(dead_code)]
+/// Guards a liquidity operation against a stale quote (issue #328).
+///
+/// The caller computed its amounts from a quote, which fixes a price
+/// `quoted_1 / quoted_0` (for a deposit the desired amounts, for a withdrawal
+/// the minimum amounts, whose ratio is the quoted ratio). This compares that
+/// price with the pool's price at execution, `reserve_1 / reserve_0`, and
+/// fails when they differ by more than `max_deviation_bps` of the quoted price:
+///
+/// `|reserve_1 * quoted_0 - quoted_1 * reserve_0| * 10_000 / (quoted_1 * reserve_0)`
+///
+/// `None` disables the check. An empty pool has no price, so the check passes
+/// (the first deposit sets it). With a limit set, a quote with a zero side has
+/// no price to compare against and is rejected as `ZeroAmount`.
+pub fn check_reserve_deviation(
+    reserve_0: i128,
+    reserve_1: i128,
+    quoted_0: i128,
+    quoted_1: i128,
+    max_deviation_bps: Option<u32>,
+) -> Result<(), RouterError> {
+    let Some(max_bps) = max_deviation_bps else {
+        return Ok(());
+    };
+    if max_bps as i128 > BPS_DENOMINATOR {
+        return Err(RouterError::InvalidDeviationBps);
+    }
+    if reserve_0 <= 0 || reserve_1 <= 0 {
+        return Ok(());
+    }
+    if quoted_0 <= 0 || quoted_1 <= 0 {
+        return Err(RouterError::ZeroAmount);
+    }
+
+    // 256-bit intermediates: reserves and amounts are each up to ~2^127.
+    let pool = U256::from(reserve_1 as u128) * U256::from(quoted_0 as u128);
+    let quote = U256::from(quoted_1 as u128) * U256::from(reserve_0 as u128);
+    let diff = if pool > quote { pool - quote } else { quote - pool };
+    // diff * 10_000 <= quote * max_bps, kept in multiplication form so nothing
+    // is rounded in the caller's favour.
+    if diff.checked_mul(U256::from(BPS_DENOMINATOR as u128)).is_none_or(|lhs| {
+        quote.checked_mul(U256::from(max_bps)).is_none_or(|rhs| lhs > rhs)
+    }) {
+        return Err(RouterError::ReserveDeviationExceeded);
+    }
+    Ok(())
+}
+
 pub fn sort_tokens(
     token_a: &Address,
     token_b: &Address,

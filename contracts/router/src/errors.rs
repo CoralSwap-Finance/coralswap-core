@@ -32,4 +32,9 @@ pub enum RouterError {
     PriceImpactTooHigh = 319,
     /// Price-impact cap above 10_000 bps (100%) (issue #345).
     InvalidPriceImpactCap = 320,
+    /// The pool's reserves at execution have moved further from the quote the
+    /// amounts were computed from than `max_deviation_bps` allows (issue #328).
+    ReserveDeviationExceeded = 321,
+    /// `max_deviation_bps` above 10_000 (100%) (issue #328).
+    InvalidDeviationBps = 322,
 }

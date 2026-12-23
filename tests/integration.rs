@@ -50,6 +50,7 @@ mod integration_tests {
             to: Address,
             deadline: u64,
             deadline_ledger: Option<u32>,
+            max_deviation_bps: Option<u32>,
         ) -> (i128, i128, i128);
         fn remove_liquidity(
             env: Env,
@@ -61,6 +62,7 @@ mod integration_tests {
             to: Address,
             deadline: u64,
             deadline_ledger: Option<u32>,
+            max_deviation_bps: Option<u32>,
         ) -> (i128, i128);
         fn swap_exact_tokens_for_tokens(
             env: Env,
@@ -288,7 +290,7 @@ mod integration_tests {
         let deadline = env.ledger().timestamp() + 100;
         let (amount_a, amount_b, liquidity) = router_client.add_liquidity(
             &token_a, &token_b, &deposit_a, &deposit_b, &deposit_a, &deposit_b, &user, &deadline,
-            &None,
+            &None, &None,
         );
 
         assert_eq!(amount_a, deposit_a);
@@ -324,8 +326,9 @@ mod integration_tests {
         let new_k = reserve_a2.checked_mul(reserve_b2).expect("k overflow");
         assert!(new_k >= previous_k, "k invariant must be preserved after fee-adjusted swap");
 
-        let (returned_a, returned_b) = router_client
-            .remove_liquidity(&token_a, &token_b, &liquidity, &0, &0, &user, &deadline, &None);
+        let (returned_a, returned_b) = router_client.remove_liquidity(
+            &token_a, &token_b, &liquidity, &0, &0, &user, &deadline, &None, &None,
+        );
 
         assert!(returned_a > 0, "remove_liquidity must return token_a");
         assert!(returned_b > 0, "remove_liquidity must return token_b");
@@ -408,7 +411,7 @@ mod integration_tests {
             StellarAssetClient::new(&env, token_b).mint(&user, &deposits);
             router_client.add_liquidity(
                 token_a, token_b, &deposits, &deposits, &deposits, &deposits, &user, &deadline,
-                &None,
+                &None, &None,
             );
         }
 

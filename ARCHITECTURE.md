@@ -139,6 +139,7 @@ The user-facing contract that simplifies interaction with the protocol.
 
 - **Swap routing**: Finds the best path across 1-hop (direct), 2-hop, and 3-hop routes using configurable hub tokens. Supports both `swap_exact_tokens_for_tokens` and `swap_tokens_for_exact_tokens`.
 - **Liquidity**: `add_liquidity` computes optimal deposit amounts to preserve pool ratios; `remove_liquidity` burns LP tokens and enforces minimum output amounts.
+- **Stale-quote guard**: both liquidity functions take an optional `max_deviation_bps: Option<u32>`. When set, the pool's price at execution (`reserve_1 / reserve_0`, read fresh) must be within that many basis points of the price the caller's amounts imply (the desired amounts for `add_liquidity`, the minimum amounts for `remove_liquidity`), otherwise the call reverts with `ReserveDeviationExceeded`. `None` applies no limit; an empty pool has no price, so the first deposit is never blocked. Above 10,000 bps is `InvalidDeviationBps`.
 - **Deadline enforcement**: All user-facing router operations accept a deadline timestamp and an optional ledger-sequence deadline (`deadline_ledger: Option<u32>`, `None` = no ledger bound), and revert with `Expired` if either has passed. Both are checked before the first hop.
 - **LP attribution**: `Pair::deposit_lp(from, amount)` stages LP tokens against the depositor and `Pair::burn(to)` redeems only that caller's staged amount (falling back to unattributed raw transfers), so concurrent withdrawals cannot consume each other's LP and the `MINIMUM_LIQUIDITY` seed is never burnable.
 
