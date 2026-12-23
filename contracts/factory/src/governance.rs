@@ -16,6 +16,8 @@ use soroban_sdk::{Address, Env, Vec};
 ///
 /// Applies uniformly to every multisig-gated function: `pause`, `unpause`,
 /// `freeze_pair`, `unfreeze_pair`, `propose_upgrade`, `cancel_upgrade`.
+/// Fee setter recovery also uses this same quorum through
+/// `Factory::set_fee_to_setter_by_governance`.
 ///
 /// The set of signers is fixed at `initialize`, so the threshold cannot be
 /// lowered by shrinking the set at runtime; the function is pure so that the

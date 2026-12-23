@@ -140,7 +140,47 @@ stellar contract invoke \
   --fee_to_setter <FEE_SETTER_ADDRESS>
 ```
 
-The `signers` array accepts 1–10 addresses that form the multisig set for governance operations (pause, upgrade). The quorum is a strict majority (`n/2 + 1`); duplicate or unregistered signers do not count.
+The `signers` array accepts 1–10 addresses that form the multisig set for governance operations (pause, upgrade, and fee setter recovery). The quorum is a strict majority (`n/2 + 1`); duplicate or unregistered signers do not count.
+
+### Fee Setter Handoff and Recovery
+
+The fee setter must be a registered signer. A handoff is two-step: the active
+setter proposes another registered signer, and that proposed address must
+accept using its own authorization. Until acceptance, the active setter keeps
+all setter permissions. The active setter may cancel an unaccepted proposal.
+
+```bash
+# Run as the current fee setter. This does not transfer the role yet.
+stellar contract invoke \
+  --id $FACTORY_ID \
+  --source current-fee-setter \
+  --network testnet \
+  -- \
+  propose_fee_to_setter \
+  --setter <CURRENT_SETTER_ADDRESS> \
+  --new_setter <NEW_SETTER_ADDRESS>
+
+# Run with the proposed address's authorization to complete the handoff.
+stellar contract invoke \
+  --id $FACTORY_ID \
+  --source new-fee-setter \
+  --network testnet \
+  -- \
+  accept_fee_to_setter \
+  --new_setter <NEW_SETTER_ADDRESS>
+```
+
+If the current setter is unavailable or compromised, the registered signer
+multisig can recover the role without a WASM upgrade. Submit
+`set_fee_to_setter_by_governance` with the target registered signer and
+authorizations from a strict majority (`n/2 + 1`) of registered signers. A
+successful recovery clears any pending handoff. The same quorum recovery path
+is used regardless of whether the current setter can act. Events for proposal,
+acceptance, cancellation, and governance recovery include both the old and new
+setter addresses.
+
+To cancel an unaccepted proposal, invoke `cancel_fee_to_setter` as the current
+setter with `--setter <CURRENT_SETTER_ADDRESS>`.
 
 ### 4. Deploy and Initialize the Router
 

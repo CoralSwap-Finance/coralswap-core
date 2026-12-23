@@ -9,7 +9,10 @@
 //! | Entry point                | Signature                                                     | Authorizer          |
 //! |----------------------------|---------------------------------------------------------------|---------------------|
 //! | `set_fee_to`               | `(setter, fee_to, fee_bps)`                                   | the `fee_to_setter` |
-//! | `set_fee_to_setter`        | `(setter, new_setter)`                                        | the `fee_to_setter` |
+//! | `propose_fee_to_setter`    | `(setter, new_setter)`                                        | the `fee_to_setter` |
+//! | `accept_fee_to_setter`     | `(new_setter)`                                                 | the pending setter |
+//! | `cancel_fee_to_setter`     | `(setter)`                                                     | the `fee_to_setter` |
+//! | `set_fee_to_setter_by_governance` | `(signers, new_setter)`                               | multisig quorum     |
 //! | `set_pair_fee`             | `(setter, pair, fee_bps)`                                     | the `fee_to_setter` |
 //! | `set_pair_lp_token_paused` | `(setter, pair, paused)`                                      | the `fee_to_setter` |
 //! | `set_pair_stale_threshold`  | `(setter, pair, threshold)`                                   | the `fee_to_setter` |
@@ -28,8 +31,8 @@
 
 use coralswap_shared::auth_args;
 use coralswap_shared::test_support as auth;
-use soroban_sdk::testutils::Address as _;
-use soroban_sdk::{Address, BytesN, Env, Vec};
+use soroban_sdk::testutils::{Address as _, Events, MockAuth, MockAuthInvoke};
+use soroban_sdk::{symbol_short, Address, BytesN, Env, IntoVal, Val, Vec};
 
 use crate::{Factory, FactoryClient};
 
@@ -38,6 +41,7 @@ struct Ctx {
     factory: FactoryClient<'static>,
     factory_id: Address,
     setter: Address,
+    signers: Vec<Address>,
     stranger: Address,
     /// A stand-in for a deployed pair. `set_pair_fee` and
     /// `deposit_protocol_fee` only compare addresses, so the authorization
@@ -55,7 +59,10 @@ impl Ctx {
 
         let factory_id = env.register(Factory, ());
         let setter = Address::generate(&env);
-        let signers = Vec::from_array(&env, [Address::generate(&env)]);
+        let signers = Vec::from_array(
+            &env,
+            [setter.clone(), Address::generate(&env), Address::generate(&env)],
+        );
         let empty_wasm = BytesN::from_array(&env, &[0u8; 32]);
         let stranger = Address::generate(&env);
         let pair = Address::generate(&env);
@@ -65,7 +72,7 @@ impl Ctx {
         let factory = FactoryClient::new(&env, &factory_id);
         factory.initialize(&signers, &empty_wasm, &empty_wasm, &empty_wasm, &setter);
 
-        Self { env, factory, factory_id, setter, stranger, pair, token, recipient }
+        Self { env, factory, factory_id, setter, signers, stranger, pair, token, recipient }
     }
 
     /// Sets `fee_to` through a scoped authorization, so fee-dependent entry
@@ -80,6 +87,49 @@ impl Ctx {
         );
         self.factory.set_fee_to(&self.setter, &Some(fee_to.clone()), &fee_bps);
     }
+}
+
+fn assert_setter_event(c: &Ctx, action: &str, old: &Address, new: &Address) {
+    assert_setter_events(c, &[(action, old, new)]);
+}
+
+fn assert_setter_events(c: &Ctx, events: &[(&str, &Address, &Address)]) {
+    let mut expected = Vec::<(Address, Vec<Val>, Val)>::new(&c.env);
+    for (action, old, new) in events {
+        let action = match *action {
+            "proposed" => symbol_short!("proposed"),
+            "accepted" => symbol_short!("accepted"),
+            "cancelled" => symbol_short!("cancelled"),
+            "gov_set" => symbol_short!("gov_set"),
+            _ => panic!("unexpected fee setter event action"),
+        };
+        let mut topics = Vec::<Val>::new(&c.env);
+        topics.push_back(symbol_short!("setter").into_val(&c.env));
+        topics.push_back(action.into_val(&c.env));
+        let data = ((*old).clone(), (*new).clone()).into_val(&c.env);
+        expected.push_back((c.factory_id.clone(), topics, data));
+    }
+    assert_eq!(c.env.events().all(), expected);
+}
+
+fn allow_governance_signers(c: &Ctx, signers: &Vec<Address>, new_setter: &Address) {
+    let args = auth_args!(&c.env, signers.clone(), new_setter.clone());
+    let signers = signers.iter().collect::<std::vec::Vec<_>>();
+    let invokes = signers
+        .iter()
+        .map(|_| MockAuthInvoke {
+            contract: &c.factory_id,
+            fn_name: "set_fee_to_setter_by_governance",
+            args: args.clone(),
+            sub_invokes: &[],
+        })
+        .collect::<std::vec::Vec<_>>();
+    let auths = signers
+        .iter()
+        .zip(invokes.iter())
+        .map(|(address, invoke)| MockAuth { address, invoke })
+        .collect::<std::vec::Vec<_>>();
+    c.env.mock_auths(&auths);
 }
 
 // ─────────────────────────────────────────────
@@ -153,27 +203,216 @@ fn set_pair_fee_is_authorized_by_the_setter() {
 }
 
 #[test]
-fn set_fee_to_setter_is_authorized_by_the_current_setter() {
+fn proposing_a_fee_setter_is_authorized_by_the_current_setter() {
     let c = Ctx::new();
-    let next = Address::generate(&c.env);
+    let next = c.signers.get(1).unwrap();
 
     auth::allow(
         &c.env,
         &c.setter,
         &c.factory_id,
-        "set_fee_to_setter",
+        "propose_fee_to_setter",
         auth_args!(&c.env, c.setter.clone(), next.clone()),
     );
-    c.factory.set_fee_to_setter(&c.setter, &next);
+    c.factory.propose_fee_to_setter(&c.setter, &next);
+    assert_setter_event(&c, "proposed", &c.setter, &next);
 
     auth::assert_authorized(
         &c.env,
         &c.setter,
         &c.factory_id,
-        "set_fee_to_setter",
+        "propose_fee_to_setter",
         auth_args!(&c.env, c.setter.clone(), next.clone()),
     );
-    assert_eq!(c.factory.fee_to_setter(), Some(next));
+    assert_eq!(c.factory.fee_to_setter(), Some(c.setter.clone()));
+}
+
+#[test]
+fn pending_setter_cannot_act_and_old_setter_keeps_rights_until_acceptance() {
+    let c = Ctx::new();
+    let next = c.signers.get(1).unwrap();
+    auth::allow(
+        &c.env,
+        &c.setter,
+        &c.factory_id,
+        "propose_fee_to_setter",
+        auth_args!(&c.env, c.setter.clone(), next.clone()),
+    );
+    c.factory.propose_fee_to_setter(&c.setter, &next);
+    assert_setter_event(&c, "proposed", &c.setter, &next);
+
+    auth::allow(
+        &c.env,
+        &next,
+        &c.factory_id,
+        "set_fee_to",
+        auth_args!(&c.env, next.clone(), c.recipient.clone(), 30u32),
+    );
+    assert!(
+        c.factory.try_set_fee_to(&next, &Some(c.recipient.clone()), &30).is_err(),
+        "the pending setter must not have setter powers before acceptance"
+    );
+
+    auth::allow(
+        &c.env,
+        &c.setter,
+        &c.factory_id,
+        "set_fee_to",
+        auth_args!(&c.env, c.setter.clone(), c.recipient.clone(), 30u32),
+    );
+    c.factory.set_fee_to(&c.setter, &Some(c.recipient.clone()), &30);
+    assert_eq!(c.factory.fee_to(), Some(c.recipient.clone()));
+
+    auth::allow(
+        &c.env,
+        &next,
+        &c.factory_id,
+        "accept_fee_to_setter",
+        auth_args!(&c.env, next.clone()),
+    );
+    c.factory.accept_fee_to_setter(&next);
+    assert_setter_event(&c, "accepted", &c.setter, &next);
+    assert_eq!(c.factory.fee_to_setter(), Some(next.clone()));
+
+    auth::allow(
+        &c.env,
+        &c.setter,
+        &c.factory_id,
+        "set_fee_to",
+        auth_args!(&c.env, c.setter.clone(), c.stranger.clone(), 20u32),
+    );
+    assert!(
+        c.factory.try_set_fee_to(&c.setter, &Some(c.stranger.clone()), &20).is_err(),
+        "the old setter must lose its rights after acceptance"
+    );
+}
+
+#[test]
+fn stranger_cannot_accept_a_pending_fee_setter_handoff() {
+    let c = Ctx::new();
+    let next = c.signers.get(1).unwrap();
+    auth::allow(
+        &c.env,
+        &c.setter,
+        &c.factory_id,
+        "propose_fee_to_setter",
+        auth_args!(&c.env, c.setter.clone(), next.clone()),
+    );
+    c.factory.propose_fee_to_setter(&c.setter, &next);
+
+    auth::allow(
+        &c.env,
+        &c.stranger,
+        &c.factory_id,
+        "accept_fee_to_setter",
+        auth_args!(&c.env, c.stranger.clone()),
+    );
+    assert!(
+        c.factory.try_accept_fee_to_setter(&c.stranger).is_err(),
+        "a stranger must not accept another address's pending handoff"
+    );
+    assert_eq!(c.factory.fee_to_setter(), Some(c.setter));
+}
+
+#[test]
+fn current_setter_can_cancel_a_pending_handoff() {
+    let c = Ctx::new();
+    let next = c.signers.get(1).unwrap();
+    auth::allow(
+        &c.env,
+        &c.setter,
+        &c.factory_id,
+        "propose_fee_to_setter",
+        auth_args!(&c.env, c.setter.clone(), next.clone()),
+    );
+    c.factory.propose_fee_to_setter(&c.setter, &next);
+
+    auth::allow(
+        &c.env,
+        &c.setter,
+        &c.factory_id,
+        "cancel_fee_to_setter",
+        auth_args!(&c.env, c.setter.clone()),
+    );
+    c.factory.cancel_fee_to_setter(&c.setter);
+    assert_setter_event(&c, "cancelled", &c.setter, &next);
+
+    auth::allow(
+        &c.env,
+        &next,
+        &c.factory_id,
+        "accept_fee_to_setter",
+        auth_args!(&c.env, next.clone()),
+    );
+    assert!(c.factory.try_accept_fee_to_setter(&next).is_err());
+    assert_eq!(c.factory.fee_to_setter(), Some(c.setter));
+}
+
+#[test]
+fn governance_quorum_can_replace_the_fee_setter() {
+    let c = Ctx::new();
+    let next = c.signers.get(1).unwrap();
+    let quorum = Vec::from_array(&c.env, [c.signers.get(0).unwrap(), c.signers.get(1).unwrap()]);
+
+    allow_governance_signers(&c, &quorum, &next);
+    c.factory.set_fee_to_setter_by_governance(&quorum, &next);
+
+    assert_setter_event(&c, "gov_set", &c.setter, &next);
+    assert_eq!(c.factory.fee_to_setter(), Some(next.clone()));
+}
+
+#[test]
+fn governance_replacement_fails_below_quorum() {
+    let c = Ctx::new();
+    let next = c.signers.get(1).unwrap();
+    let below_quorum = Vec::from_array(&c.env, [c.signers.get(0).unwrap()]);
+
+    auth::allow(
+        &c.env,
+        &c.signers.get(0).unwrap(),
+        &c.factory_id,
+        "set_fee_to_setter_by_governance",
+        auth_args!(&c.env, below_quorum.clone(), next.clone()),
+    );
+    assert!(
+        c.factory.try_set_fee_to_setter_by_governance(&below_quorum, &next).is_err(),
+        "one signer must not reach the three-signer quorum"
+    );
+    assert_eq!(c.factory.fee_to_setter(), Some(c.setter));
+}
+
+#[test]
+fn governance_replacement_clears_and_emits_cancellation_for_pending_handoff() {
+    let c = Ctx::new();
+    let pending = c.signers.get(1).unwrap();
+    let replacement = c.signers.get(2).unwrap();
+    auth::allow(
+        &c.env,
+        &c.setter,
+        &c.factory_id,
+        "propose_fee_to_setter",
+        auth_args!(&c.env, c.setter.clone(), pending.clone()),
+    );
+    c.factory.propose_fee_to_setter(&c.setter, &pending);
+
+    let quorum = Vec::from_array(&c.env, [c.setter.clone(), pending.clone()]);
+    allow_governance_signers(&c, &quorum, &replacement);
+    c.factory.set_fee_to_setter_by_governance(&quorum, &replacement);
+
+    assert_setter_events(
+        &c,
+        &[("cancelled", &c.setter, &pending), ("gov_set", &c.setter, &replacement)],
+    );
+    assert_eq!(c.factory.fee_to_setter(), Some(replacement));
+
+    auth::allow(
+        &c.env,
+        &pending,
+        &c.factory_id,
+        "accept_fee_to_setter",
+        auth_args!(&c.env, pending.clone()),
+    );
+    assert!(c.factory.try_accept_fee_to_setter(&pending).is_err());
 }
 
 // ─────────────────────────────────────────────
@@ -219,20 +458,20 @@ fn set_pair_fee_rejects_a_stranger() {
 }
 
 #[test]
-fn set_fee_to_setter_rejects_a_stranger() {
+fn propose_fee_to_setter_rejects_a_stranger() {
     let c = Ctx::new();
-    let next = Address::generate(&c.env);
+    let next = c.signers.get(1).unwrap();
 
     auth::allow(
         &c.env,
         &c.stranger,
         &c.factory_id,
-        "set_fee_to_setter",
+        "propose_fee_to_setter",
         auth_args!(&c.env, c.stranger.clone(), next.clone()),
     );
     assert!(
-        c.factory.try_set_fee_to_setter(&c.stranger, &next).is_err(),
-        "a stranger must not reassign the setter role"
+        c.factory.try_propose_fee_to_setter(&c.stranger, &next).is_err(),
+        "a stranger must not propose a fee setter handoff"
     );
     assert_eq!(c.factory.fee_to_setter(), Some(c.setter));
 }
@@ -321,7 +560,7 @@ fn every_gated_entry_point_fails_with_no_authorization_at_all() {
     assert!(c.factory.try_set_pair_fee(&c.setter, &c.pair, &30).is_err());
     assert!(c.factory.try_set_pair_lp_token_paused(&c.setter, &c.pair, &true).is_err());
     assert!(c.factory.try_set_pair_stale_threshold(&c.setter, &c.pair, &500u32).is_err());
-    assert!(c.factory.try_set_fee_to_setter(&c.setter, &c.stranger).is_err());
+    assert!(c.factory.try_propose_fee_to_setter(&c.setter, &c.stranger).is_err());
     assert!(c.factory.try_deposit_protocol_fee(&c.pair, &c.token, &1_000i128).is_err());
 
     assert_eq!(c.factory.fee_to(), Some(c.recipient));

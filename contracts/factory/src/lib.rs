@@ -551,12 +551,14 @@ impl Factory {
         Ok(())
     }
 
-    pub fn set_fee_to_setter(
+    /// Proposes a fee setter handoff. The current setter remains active until
+    /// `new_setter` accepts the proposal with its own authorization.
+    pub fn propose_fee_to_setter(
         env: Env,
         setter: Address,
         new_setter: Address,
     ) -> Result<(), FactoryError> {
-        let mut storage = storage::get_factory_storage(&env).ok_or(FactoryError::NotInitialized)?;
+        let storage = storage::get_factory_storage(&env).ok_or(FactoryError::NotInitialized)?;
 
         setter.require_auth();
         ensure_fee_to_setter_is_registered(&storage)?;
@@ -569,11 +571,91 @@ impl Factory {
             return Err(FactoryError::Unauthorized);
         }
 
+        if storage::get_pending_fee_to_setter(&env).is_some() {
+            return Err(FactoryError::FeeToSetterAlreadyPending);
+        }
+
+        storage::set_pending_fee_to_setter(
+            &env,
+            &storage::PendingFeeToSetter { new_setter: new_setter.clone() },
+        );
+        storage::extend_instance_ttl(&env);
+
+        events::FactoryEvents::fee_to_setter_proposed(&env, &setter, &new_setter);
+
+        Ok(())
+    }
+
+    /// Accepts the pending fee setter handoff. Only the proposed setter can
+    /// accept, and it becomes active only after authenticating this call.
+    pub fn accept_fee_to_setter(env: Env, new_setter: Address) -> Result<(), FactoryError> {
+        let mut storage = storage::get_factory_storage(&env).ok_or(FactoryError::NotInitialized)?;
+        let pending =
+            storage::get_pending_fee_to_setter(&env).ok_or(FactoryError::NoPendingFeeToSetter)?;
+
+        new_setter.require_auth();
+        ensure_fee_to_setter_is_registered(&storage)?;
+
+        if pending.new_setter != new_setter {
+            return Err(FactoryError::Unauthorized);
+        }
+
+        let old_setter = storage.fee_to_setter.clone();
+        storage.fee_to_setter = new_setter.clone();
+        storage::set_factory_storage(&env, &storage);
+        storage::remove_pending_fee_to_setter(&env);
+        storage::extend_instance_ttl(&env);
+
+        events::FactoryEvents::fee_to_setter_accepted(&env, &old_setter, &new_setter);
+
+        Ok(())
+    }
+
+    /// Cancels a pending handoff. Only the currently active fee setter can
+    /// cancel, so an unaccepted proposal never removes its control.
+    pub fn cancel_fee_to_setter(env: Env, setter: Address) -> Result<(), FactoryError> {
+        let storage = storage::get_factory_storage(&env).ok_or(FactoryError::NotInitialized)?;
+        let pending =
+            storage::get_pending_fee_to_setter(&env).ok_or(FactoryError::NoPendingFeeToSetter)?;
+
+        setter.require_auth();
+        ensure_fee_to_setter_is_registered(&storage)?;
+
+        if setter != storage.fee_to_setter {
+            return Err(FactoryError::Unauthorized);
+        }
+
+        storage::remove_pending_fee_to_setter(&env);
+        storage::extend_instance_ttl(&env);
+        events::FactoryEvents::fee_to_setter_cancelled(&env, &setter, &pending.new_setter);
+
+        Ok(())
+    }
+
+    /// Replaces the fee setter through the factory multisig, allowing recovery
+    /// when the current setter is unavailable or compromised.
+    pub fn set_fee_to_setter_by_governance(
+        env: Env,
+        signers: Vec<Address>,
+        new_setter: Address,
+    ) -> Result<(), FactoryError> {
+        let mut storage = storage::get_factory_storage(&env).ok_or(FactoryError::NotInitialized)?;
+        governance::verify_multisig(&env, &storage.signers, &signers)?;
+
+        if !storage.signers.contains(&new_setter) {
+            return Err(FactoryError::Unauthorized);
+        }
+
+        let old_setter = storage.fee_to_setter.clone();
+        if let Some(pending) = storage::get_pending_fee_to_setter(&env) {
+            storage::remove_pending_fee_to_setter(&env);
+            events::FactoryEvents::fee_to_setter_cancelled(&env, &old_setter, &pending.new_setter);
+        }
+
         storage.fee_to_setter = new_setter.clone();
         storage::set_factory_storage(&env, &storage);
         storage::extend_instance_ttl(&env);
-
-        events::FactoryEvents::fee_to_setter_set(&env, &new_setter);
+        events::FactoryEvents::fee_to_setter_governance_set(&env, &old_setter, &new_setter);
 
         Ok(())
     }

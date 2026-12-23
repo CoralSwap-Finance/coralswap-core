@@ -95,8 +95,32 @@ impl FactoryEvents {
         env.events().publish((soroban_sdk::symbol_short!("fee_to"),), new_fee_to.clone());
     }
 
-    pub fn fee_to_setter_set(env: &Env, new_setter: &Address) {
-        env.events().publish((soroban_sdk::symbol_short!("setter"),), new_setter.clone());
+    pub fn fee_to_setter_proposed(env: &Env, old_setter: &Address, new_setter: &Address) {
+        env.events().publish(
+            (soroban_sdk::symbol_short!("setter"), soroban_sdk::symbol_short!("proposed")),
+            (old_setter.clone(), new_setter.clone()),
+        );
+    }
+
+    pub fn fee_to_setter_accepted(env: &Env, old_setter: &Address, new_setter: &Address) {
+        env.events().publish(
+            (soroban_sdk::symbol_short!("setter"), soroban_sdk::symbol_short!("accepted")),
+            (old_setter.clone(), new_setter.clone()),
+        );
+    }
+
+    pub fn fee_to_setter_cancelled(env: &Env, old_setter: &Address, pending_setter: &Address) {
+        env.events().publish(
+            (soroban_sdk::symbol_short!("setter"), soroban_sdk::symbol_short!("cancelled")),
+            (old_setter.clone(), pending_setter.clone()),
+        );
+    }
+
+    pub fn fee_to_setter_governance_set(env: &Env, old_setter: &Address, new_setter: &Address) {
+        env.events().publish(
+            (soroban_sdk::symbol_short!("setter"), soroban_sdk::symbol_short!("gov_set")),
+            (old_setter.clone(), new_setter.clone()),
+        );
     }
 
     pub fn protocol_fee_updated(
