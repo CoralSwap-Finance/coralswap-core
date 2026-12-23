@@ -28,6 +28,7 @@ mod frozen;
 mod initialize;
 mod lp_pause;
 mod mint;
+mod migration;
 mod mint_single_side;
 mod oracle;
 mod pair_fee_override;
