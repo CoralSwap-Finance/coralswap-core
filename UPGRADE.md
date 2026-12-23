@@ -16,17 +16,16 @@ This replaces the contract's executable code while preserving its **contract ID*
 
 ## CoralSwap Upgrade Mechanism
 
-CoralSwap implements a **timelocked multisig upgrade** process on the Factory contract. Upgrades cannot be applied instantly — a mandatory 72-hour waiting period protects users from malicious or rushed changes.
+CoralSwap implements a **timelocked multisig upgrade** process on the Factory contract. Upgrades cannot be applied instantly — a mandatory 72-hour waiting period protects users from malicious or rushed changes. Each proposal then has a seven-day execution window; after it closes, the proposal cannot be executed and must be cleared permissionlessly.
 
 ### Architecture
 
 ```
-propose_upgrade() ──→ 72-hour timelock ──→ execute_upgrade()
-       │                                          │
-  multisig gate                              anyone can call
-  (> n/2 signers)                       (after timelock expires)
-       │
- cancel_upgrade() ←── multisig gate
+propose_upgrade() ──→ 72-hour delay ──→ 7-day execution window
+       │                                       │
+  multisig gate                   anyone can execute or expire
+  (> n/2 signers)                              │
+       └── cancel_upgrade() ←── multisig      └── expire_upgrade()
 ```
 
 ### Timelock Parameters
@@ -35,6 +34,9 @@ propose_upgrade() ──→ 72-hour timelock ──→ execute_upgrade()
 |---|---|
 | Delay | 72 hours |
 | Delay in ledgers | ~51,840 (assuming 5-second ledger close) |
+| Execution grace period | 7 days after the delay |
+| Grace period in ledgers | ~120,960 |
+| Expiry | `proposed_at + 51,840 + 120,960`; execution is valid through this ledger |
 | Multisig threshold | strict majority: `n / 2 + 1` (i.e. `> n / 2`) where `n` = number of registered signers, counting distinct registered signers only |
 | Max signers | 10 |
 
@@ -86,26 +88,34 @@ stellar contract invoke \
 This stores a `PendingUpgrade` record containing:
 - The new WASM hash
 - The ledger sequence at proposal time
+- The earliest execution ledger (`eta = proposed_at + 51,840`)
+- The last execution ledger (`expires_at = eta + 120,960`)
 
-An `UpgradeProposed` event is emitted on-chain.
+A `prop_upg` event is emitted on-chain with the WASM hash, proposal ledger,
+and `eta`. Use `get_pending_upgrade` to retrieve
+`(new_wasm_hash, proposed_at_ledger, eta, expires_at)`.
 
-**Constraint**: Only one proposal can be active at a time. If a proposal already exists, it must be cancelled or executed before a new one can be submitted.
+**Constraint**: Only one proposal can be active at a time. If a proposal
+already exists, it must be cancelled, executed, or cleared after expiry before
+a new one can be submitted.
 
 ### 4. Wait for the Timelock
 
-The upgrade cannot be executed until 51,840 ledgers (~72 hours) have passed since the proposal.
+The upgrade cannot be executed until `eta`, 51,840 ledgers (~72 hours) after
+the proposal.
 
-Monitor the current ledger sequence:
+Monitor the proposal's `eta` and `expires_at` using `get_pending_upgrade`:
 
 ```bash
 stellar contract invoke \
   --id $FACTORY_ID \
   --network mainnet \
   -- \
-  is_paused
+  get_pending_upgrade
 ```
 
-Use a block explorer to track ledger progression and estimate when the timelock expires.
+Plan execution between `eta` and `expires_at` inclusive. If the window is
+missed, the proposal becomes unusable.
 
 ### 5. Execute the Upgrade
 
@@ -121,11 +131,17 @@ stellar contract invoke \
 ```
 
 This will:
-1. Verify the timelock has expired (reverts with `UpgradeTimelockNotExpired` if too early)
+1. Reject execution before `eta` with `UpgradeTimelockNotExpired`, or after `expires_at` with `UpgradeExpired`
 2. Call `env.deployer().update_current_contract_wasm(new_wasm_hash)`
 3. Clear the pending proposal
 4. Increment `protocol_version` in Factory storage
-5. Emit an `UpgradeExecuted` event
+5. Emit an `upgraded` event containing the applied WASM hash and new protocol version
+
+An expired `execute_upgrade` call returns `UpgradeExpired`. Soroban rolls back
+storage changes when a contract call returns an error, so clearing is a
+separate permissionless call: invoke `expire_upgrade` after `expires_at`. It
+removes the pending proposal and emits `upg_exp` with its hash and expiry
+ledger. This cleanup does not require a multisig cancellation.
 
 ### 6. Verify the Upgrade
 
@@ -140,7 +156,8 @@ Compare the reported hash against `$NEW_WASM_HASH`.
 
 ## Cancelling an Upgrade
 
-If a vulnerability is found in the proposed WASM or the upgrade is no longer needed, cancel it before execution:
+If a vulnerability is found in the proposed WASM or the upgrade is no longer
+needed, cancel it before expiry:
 
 ```bash
 stellar contract invoke \
@@ -152,7 +169,17 @@ stellar contract invoke \
   --signers '["<SIGNER_1>", "<SIGNER_2>"]'
 ```
 
-Cancellation requires the same multisig threshold as proposing. This clears the `PendingUpgrade` record.
+Cancellation requires the same multisig threshold as proposing. This clears
+the `PendingUpgrade` record and emits `upg_canc` with the cancelled WASM hash.
+
+## Upgrade Events
+
+| Event topic | Data | Meaning |
+|---|---|---|
+| `prop_upg` | `(new_wasm_hash: BytesN<32>, proposed_at: u32, eta: u32)` | Multisig proposed an upgrade and its earliest execution ledger. |
+| `upg_canc` | `new_wasm_hash: BytesN<32>` | Multisig cancelled the proposal. |
+| `upg_exp` | `(new_wasm_hash: BytesN<32>, expires_at: u32)` | Anyone cleared the proposal after its execution window expired. |
+| `upgraded` | `(new_wasm_hash: BytesN<32>, new_version: u32)` | The factory applied this WASM hash. |
 
 ## Storage Migrations
 
@@ -233,4 +260,5 @@ If a critical vulnerability is discovered in a deployed contract:
 2. **Propose the fix** via `propose_upgrade()` with the patched WASM hash.
 3. The 72-hour timelock still applies — there is no emergency bypass. This is a deliberate security trade-off that prevents malicious instant upgrades at the cost of slower emergency response.
 4. If the vulnerability allows fund extraction, communicate with users to withdraw liquidity while the protocol is paused.
-5. Execute the upgrade after the timelock expires, then unpause.
+5. Execute the upgrade during its seven-day window after the timelock opens,
+   then unpause.

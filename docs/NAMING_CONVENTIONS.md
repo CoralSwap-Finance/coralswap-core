@@ -71,6 +71,8 @@ Rules:
 | Factory  | `created`                  | pair_created            |
 | Factory  | `paused` / `unpaused`      | protocol pause state    |
 | Factory  | `prop_upg`                 | upgrade proposed        |
+| Factory  | `upg_canc`                 | upgrade cancelled       |
+| Factory  | `upg_exp`                  | expired upgrade cleared |
 | Factory  | `upgraded`                 | upgrade executed        |
 | Factory  | `fee_to` / `setter`        | fee config changes      |
 | Factory  | `fee_upd`                  | protocol fee updated    |

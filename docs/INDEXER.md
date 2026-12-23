@@ -67,8 +67,14 @@ Emitted whenever a new liquidity pair is deployed:
 
 | Event | Topic 0 | Topic 1 | Data Tuple | Description |
 |---|---|---|---|---|
-| `upgrade_proposed` | `Symbol("upgrade_proposed")` | `new_wasm_hash: BytesN<32>` | `()` | Upgrade proposed by multisig. |
-| `upgraded` | `Symbol("upgraded")` | — | `()` | Contract WASM updated. |
+| `prop_upg` | `Symbol("prop_upg")` | — | `(new_wasm_hash: BytesN<32>, proposed_at: u32, eta: u32)` | Upgrade proposed by multisig; execution opens at `eta`. |
+| `upg_canc` | `Symbol("upg_canc")` | — | `new_wasm_hash: BytesN<32>` | Upgrade cancelled by multisig. |
+| `upg_exp` | `Symbol("upg_exp")` | — | `(new_wasm_hash: BytesN<32>, expires_at: u32)` | Expired proposal cleared permissionlessly. |
+| `upgraded` | `Symbol("upgraded")` | — | `(new_wasm_hash: BytesN<32>, new_version: u32)` | Contract WASM updated. |
+
+The upgrade execution window is from `eta` through
+`expires_at = eta + 120,960` ledgers, inclusive. Read
+`get_pending_upgrade` for `(new_wasm_hash, proposed_at, eta, expires_at)`.
 
 ---
 

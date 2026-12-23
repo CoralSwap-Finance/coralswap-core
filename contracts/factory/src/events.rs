@@ -1,4 +1,4 @@
-use soroban_sdk::{contractevent, Address, Env};
+use soroban_sdk::{contractevent, Address, BytesN, Env};
 
 /// Emitted by `Factory::freeze_pair` the moment a pool is halted.
 ///
@@ -80,15 +80,45 @@ impl FactoryEvents {
         PairUnfrozenEvent { pair: pair.clone(), by: by.clone(), ledger }.publish(env);
     }
 
-    pub fn upgrade_proposed(env: &Env, new_wasm_hash: &[u8; 32]) {
+    pub fn upgrade_proposed(
+        env: &Env,
+        new_wasm_hash: &BytesN<32>,
+        proposed_at: u32,
+        eta: u32,
+    ) {
         env.events().publish(
             (soroban_sdk::symbol_short!("prop_upg"),),
-            soroban_sdk::BytesN::from_array(env, new_wasm_hash),
+            (new_wasm_hash.clone(), proposed_at, eta),
         );
     }
 
-    pub fn upgrade_executed(env: &Env, new_version: u32) {
-        env.events().publish((soroban_sdk::symbol_short!("upgraded"),), new_version);
+    pub fn upgrade_cancelled(env: &Env, new_wasm_hash: &BytesN<32>) {
+        env.events().publish(
+            (soroban_sdk::symbol_short!("upg_canc"),),
+            new_wasm_hash.clone(),
+        );
+    }
+
+    pub fn upgrade_expired(
+        env: &Env,
+        new_wasm_hash: &BytesN<32>,
+        expires_at: u32,
+    ) {
+        env.events().publish(
+            (soroban_sdk::symbol_short!("upg_exp"),),
+            (new_wasm_hash.clone(), expires_at),
+        );
+    }
+
+    pub fn upgrade_executed(
+        env: &Env,
+        new_wasm_hash: &BytesN<32>,
+        new_version: u32,
+    ) {
+        env.events().publish(
+            (soroban_sdk::symbol_short!("upgraded"),),
+            (new_wasm_hash.clone(), new_version),
+        );
     }
 
     pub fn fee_to_set(env: &Env, new_fee_to: &Option<Address>) {
@@ -180,6 +210,8 @@ const _: () = assert!(is_convention_symbol("created"));
 const _: () = assert!(is_convention_symbol("paused"));
 const _: () = assert!(is_convention_symbol("unpaused"));
 const _: () = assert!(is_convention_symbol("prop_upg"));
+const _: () = assert!(is_convention_symbol("upg_canc"));
+const _: () = assert!(is_convention_symbol("upg_exp"));
 const _: () = assert!(is_convention_symbol("upgraded"));
 const _: () = assert!(is_convention_symbol("fee_to"));
 const _: () = assert!(is_convention_symbol("setter"));

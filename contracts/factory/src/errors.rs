@@ -41,4 +41,8 @@ pub enum FactoryError {
     ProposalNotSucceeded = 24,
     /// The cross-contract execution of a queued proposal's payload failed.
     ProposalExecutionFailed = 25,
+    /// The upgrade proposal's execution window has expired.
+    UpgradeExpired = 26,
+    /// An upgrade proposal cannot be cleared until its execution window expires.
+    UpgradeNotExpired = 27,
 }
