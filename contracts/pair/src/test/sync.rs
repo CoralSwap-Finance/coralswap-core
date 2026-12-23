@@ -26,6 +26,7 @@ impl MockToken {
 #[test]
 fn test_sync_succeeds_after_init() {
     let env = Env::default();
+    env.mock_all_auths(); // initialize requires factory auth (#302)
     let contract_id = env.register(Pair, ());
     let token_a = env.register(MockToken, ());
     let token_b = env.register(MockToken, ());
@@ -52,6 +53,7 @@ fn test_sync_succeeds_after_init() {
 #[test]
 fn test_sync_resets_reserves() {
     let env = Env::default();
+    env.mock_all_auths(); // initialize requires factory auth (#302)
     let contract_id = env.register(Pair, ());
     let token_a = env.register(MockToken, ());
     let token_b = env.register(MockToken, ());
@@ -91,6 +93,7 @@ fn test_sync_resets_reserves() {
 #[test]
 fn test_sync_updates_cumulative_prices_with_time() {
     let env = Env::default();
+    env.mock_all_auths(); // initialize requires factory auth (#302)
     let contract_id = env.register(Pair, ());
     let token_a = env.register(MockToken, ());
     let token_b = env.register(MockToken, ());
@@ -126,6 +129,7 @@ fn test_sync_updates_cumulative_prices_with_time() {
 #[test]
 fn test_sync_no_price_update_no_time() {
     let env = Env::default();
+    env.mock_all_auths(); // initialize requires factory auth (#302)
     let contract_id = env.register(Pair, ());
     let token_a = env.register(MockToken, ());
     let token_b = env.register(MockToken, ());
@@ -174,6 +178,7 @@ fn test_sync_no_price_update_no_time() {
 #[test]
 fn test_pair_state_carries_no_cumulative_price_fields() {
     let env = Env::default();
+    env.mock_all_auths(); // initialize requires factory auth (#302)
     let contract_id = env.register(Pair, ());
     let token_a = env.register(MockToken, ());
     let token_b = env.register(MockToken, ());
@@ -204,6 +209,7 @@ fn test_pair_state_carries_no_cumulative_price_fields() {
 #[test]
 fn test_sync_emits_event() {
     let env = Env::default();
+    env.mock_all_auths(); // initialize requires factory auth (#302)
     let contract_id = env.register(Pair, ());
     let token_a = env.register(MockToken, ());
     let token_b = env.register(MockToken, ());

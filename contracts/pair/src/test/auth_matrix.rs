@@ -87,6 +87,9 @@ impl Ctx {
         );
 
         let pair = PairClient::new(&env, &pair_id);
+        // initialize requires factory authorization (issue #302); the scoped
+        // auths installed by deposit()/allow() replace this blanket mock.
+        env.mock_all_auths();
         pair.initialize(&factory, &token_a_id, &token_b_id, &lp_id);
 
         let ctx = Self {

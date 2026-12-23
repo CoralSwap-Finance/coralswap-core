@@ -161,6 +161,16 @@ impl Pair {
         token_b: Address,
         lp_token: Address,
     ) -> Result<(), PairError> {
+        // 0. Only the factory may initialize a pair (issue #302). Pair
+        // addresses are deterministic in (factory, token pair), so without
+        // this anyone could initialize the not-yet-created pair address with
+        // attacker-chosen tokens and permanently block pair creation: the
+        // factory's own initialize would then hit AlreadyInitialized.
+        // Factory::create_pair invokes this with itself as `factory`, and a
+        // contract in the invocation tree satisfies its own require_auth, so
+        // the legitimate path needs no extra signature.
+        factory.require_auth();
+
         // 1. Double-init guard
         if get_pair_state(&env).is_some() {
             return Err(PairError::AlreadyInitialized);
