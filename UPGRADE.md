@@ -225,6 +225,41 @@ To deploy new versions of Pair or LP Token contracts:
 
 > Upgrading existing Pair contracts individually would require each Pair to have its own upgrade mechanism, which is not implemented in V1. Plan for this if per-pair upgrades are needed.
 
+## Liquidity Migration (V1 → V2 Pairs)
+
+Existing pairs keep running the WASM they were deployed with (see above), so a V2 pair is a **new contract**, and moving liquidity into it means moving tokens between two contracts. This section fixes the ordering of that move *before* V2 lands, so that the migration contract is built against a specified state machine instead of inventing one.
+
+The ordering is pinned by `contracts/pair/src/test/migration.rs`, which runs the sequence below against two real V1 pairs and a test-only migrator, with a failure injected after every step. When V2 exists, replace the destination pair in that module; the tests and the state machine stay.
+
+### State machine
+
+```text
+  STAGE ──► BURN ──► FUND ──► MINT ──► VERIFY ──► done
+    │         │        │        │         │
+    └─────────┴────────┴────────┴─────────┴──► any failure: the whole transaction reverts
+```
+
+| Step | What it does | State after the step |
+|------|--------------|----------------------|
+| `STAGE` | `old.deposit_lp(user, amount)` | The user's LP is held by the old pair **attributed to the user** (`pending_lp`). Only the user's own `burn` can consume it. |
+| `BURN` | `old.burn(user)` | The staged LP is burned; both tokens are paid to the **user's own account**. |
+| `FUND` | transfer both tokens from the user to the new pair | The tokens sit in the new pair, **not yet credited to anyone**. |
+| `MINT` | `new.mint(user)` | LP is minted to the user for exactly the funded tokens. |
+| `VERIFY` | `minted >= min_new_lp` | The slippage floor is checked **last**, so a miss undoes `MINT` as well. |
+
+### Rules
+
+1. **One transaction.** All five steps run inside a single contract call. A Soroban invocation that fails rolls back everything it did, so a failure at any step leaves every balance, reserve, supply and staged amount exactly as it was. The tests inject a failure after each step, with an empty and with an already-funded destination pair, and compare a full snapshot before and after.
+2. **`FUND` and `MINT` must never be in different transactions.** `Pair::mint(to)` credits whoever calls it with the tokens the pair holds beyond its reserves. Tokens funded in one transaction and minted in the next can be claimed by anyone who calls `mint` first; the test `funding_the_new_pair_in_one_transaction_and_minting_in_another_hands_the_value_to_anyone` shows the original owner ending with nothing. Do not build a client-side "approve, send, then mint" flow.
+3. **Interruptions before `FUND` are recoverable.** After `STAGE` the LP is attributed to its owner and nobody else can burn it. After `BURN` the value is plain tokens in the owner's account. These are the only two places a multi-transaction flow may pause.
+4. **Slippage is checked last.** The minimum is compared with what `MINT` actually returned, in the same transaction, so a price move between quote and execution reverts the migration rather than leaving a worse position.
+5. **Value is conserved.** The sum of each token across the user and both pairs is identical before and after; the user keeps no dust outside the two positions.
+6. **Anything added after `MINT` joins the same transaction.** A V2 rebalance step (an approval followed by a swap, for example) must be added as another checkpoint before `VERIFY`, with its own injected-failure case, and must only move assets the user owns.
+
+### Adding a step
+
+Add the checkpoint to the test migrator, add it to the `STEPS` list so the "failure at every step rolls back" test covers it, and update the table above. A step that cannot run in the same transaction as `MINT` needs a written reason here and its own interruption test, like the two for `STAGE` and `BURN`.
+
 ## Emergency Procedures
 
 If a critical vulnerability is discovered in a deployed contract:
