@@ -75,13 +75,12 @@ Rules:
 | Factory  | `fee_to` / `setter`        | fee config changes      |
 | Factory  | `fee_upd`                  | protocol fee updated    |
 | Factory  | `pair_fee`                 | per-pair fee override   |
-| Factory  | `protocol_fee_collected`   | protocol fee swept      |
 | Factory  | `pair_frozen_event` / `pair_unfrozen_event` | per-pair freeze state |
 | Pair     | `swap` / `mint` / `burn` / `sync` | core AMM events   |
 | Pair     | `burn_ss` / `mint_ss`      | single-side burn / mint |
 | Pair     | `rwd_added` / `rwd_rate` / `rwd_claim` | reward module |
 | Pair     | `stl_thrsh`                | stale threshold updated |
-| Pair     | `protocol_fee`             | protocol fee collected on pair |
+| Pair     | `protocol_fee_collected`   | protocol fee collected on pair |
 | Pair     | `flash_loan`               | flash loan executed     |
 | LpToken  | `approve` / `transfer` / `mint` / `burn` | SEP-41 standard events |
 | LpToken  | `paused` / `unpaused` / `adm_xfer` | admin lifecycle |

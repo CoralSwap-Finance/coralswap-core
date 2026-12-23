@@ -1142,7 +1142,11 @@ impl Pair {
         // Protocol fee model: the factory's fee_bps is the protocol's share of
         // the swap fee already charged by this pair (not an additional fee).
         // It is expressed in basis points of that fee: 0 = no protocol cut,
-        // 10000 = the entire swap fee goes to the protocol.
+        // 10000 = the entire swap fee goes to the protocol. The factory enforces
+        // its own bound (MAX_PROTOCOL_FEE_BPS, at most half of the fee).
+
+        // Tie the factory bound to this formula's unit (10_000 = whole fee).
+        const _: () = assert!(coralswap_shared::MAX_PROTOCOL_FEE_BPS <= 10_000);
         let protocol_fee_to = match FactoryClient::new(env, &pair.factory).try_get_fee_to() {
             Ok(Ok(Some(fee_to))) => Some(fee_to),
             _ => None,

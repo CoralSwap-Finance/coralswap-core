@@ -155,7 +155,8 @@ impl FactoryEvents {
 // chars are emitted via `symbol_short!` (the macro itself enforces the
 // length limit); longer names use the full snake_case spelling via
 // `Symbol::new`. The list below mirrors every literal used by the emitters
-// above (plus the `protocol_fee_collected` topic emitted inline in lib.rs)
+// above. The protocol fee is collected by the pair, which emits its own
+// `protocol_fee_collected` event.
 // — when a symbol is added or renamed, update it here so the build fails
 // if the convention is broken. See docs/NAMING_CONVENTIONS.md.
 // ─────────────────────────────────────────────────────────────────────────
@@ -185,7 +186,6 @@ const _: () = assert!(is_convention_symbol("fee_to"));
 const _: () = assert!(is_convention_symbol("setter"));
 const _: () = assert!(is_convention_symbol("fee_upd"));
 const _: () = assert!(is_convention_symbol("pair_fee"));
-const _: () = assert!(is_convention_symbol("protocol_fee_collected"));
 const _: () = assert!(is_convention_symbol("prop_qued"));
 const _: () = assert!(is_convention_symbol("prop_exec"));
 // `#[contractevent]` derives the topic symbol from the struct name (snake

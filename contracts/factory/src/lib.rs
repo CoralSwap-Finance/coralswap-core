@@ -20,11 +20,16 @@ use soroban_sdk::{
 };
 use storage::FactoryStorage;
 
-/// Maximum protocol-wide swap fee, in basis points (0.30%).
+/// Maximum protocol fee share, in basis points of the swap fee
+/// (10_000 = the entire swap fee; 5_000 = half of the fee).
 ///
-/// A protocol fee is only ever collected when a recipient is configured, so
-/// this is the ceiling for `set_fee_to`.
-pub const MAX_PROTOCOL_FEE_BPS: u32 = 30;
+/// `fee_bps` is a share of the LP (swap) fee charged by the pair, not an
+/// additional fee on volume. A protocol fee is only ever collected when a
+/// recipient is configured, so this is the ceiling for `set_fee_to`.
+pub const MAX_PROTOCOL_FEE_BPS: u32 = coralswap_shared::MAX_PROTOCOL_FEE_BPS;
+
+// Tie the factory bound to the pair formula's unit (10_000 = whole fee).
+const _: () = assert!(MAX_PROTOCOL_FEE_BPS <= 10_000);
 
 /// Maximum per-pair fee override, in basis points (1.00%).
 pub const MAX_PAIR_FEE_BPS: u32 = 100;
@@ -466,7 +471,7 @@ impl Factory {
     /// | `fee_to`      | `fee_bps` | State                                              |
     /// |---------------|-----------|----------------------------------------------------|
     /// | `None`        | `0`       | Collection **disabled** (protocol takes nothing)     |
-    /// | `Some(..)`    | `1..=30`  | Collection **enabled** at `fee_bps`                 |
+    /// | `Some(..)`    | `1..=5_000` | Collection **enabled** at `fee_bps`                 |
     ///
     /// The two rejected combinations are both footguns that let the protocol be
     /// *configured* as if it were earning revenue while collecting nothing:
@@ -494,7 +499,7 @@ impl Factory {
     /// |-------------------------|----------------------------------------------|
     /// | `NotInitialized`        | Factory storage absent                       |
     /// | `Unauthorized`          | `setter` is not the current `fee_to_setter`  |
-    /// | `FeeTooHigh`            | `fee_bps > 30`                               |
+    /// | `FeeTooHigh`            | `fee_bps > 5_000`                            |
     /// | `InvalidFeeRecipient`   | `fee_to == None && fee_bps > 0`              |
     /// | `FeeDisabled`           | `fee_to == Some(..) && fee_bps == 0`         |
     pub fn set_fee_to(
@@ -720,55 +725,6 @@ impl Factory {
         storage::extend_instance_ttl(&env);
 
         Ok(())
-    }
-
-    /// Records protocol fees collected by a pair.
-    ///
-    /// The pair computes the protocol's share of the swap fee, transfers it to
-    /// `fee_to`, and then calls this method so the factory can keep a
-    /// per-token balance and emit an event. Only pairs deployed by this
-    /// factory are allowed to record fees.
-    pub fn deposit_protocol_fee(
-        env: Env,
-        pair: Address,
-        token: Address,
-        amount: i128,
-    ) -> Result<(), FactoryError> {
-        pair.require_auth();
-        let factory_storage =
-            storage::get_factory_storage(&env).ok_or(FactoryError::NotInitialized)?;
-
-        if factory_storage.fee_to.is_none() || factory_storage.fee_bps == 0 {
-            return Err(FactoryError::InvalidFeeRecipient);
-        }
-
-        if !storage::is_pair(&env, &pair) {
-            return Err(FactoryError::Unauthorized);
-        }
-
-        if amount <= 0 {
-            return Err(FactoryError::Unauthorized);
-        }
-
-        let mut key = Bytes::new(&env);
-        key.append(&Symbol::new(&env, "protocol_fee_balance").to_xdr(&env));
-        key.append(&token.clone().to_xdr(&env));
-        let balance: i128 = env.storage().instance().get(&key).unwrap_or(0);
-        env.storage().instance().set(&key, &(balance + amount));
-
-        #[allow(deprecated)]
-        env.events().publish((Symbol::new(&env, "protocol_fee_collected"), token), (amount,));
-
-        storage::extend_instance_ttl(&env);
-        Ok(())
-    }
-
-    /// Returns the total protocol fees accumulated for `token`.
-    pub fn get_protocol_fee_balance(env: Env, token: Address) -> i128 {
-        let mut key = Bytes::new(&env);
-        key.append(&Symbol::new(&env, "protocol_fee_balance").to_xdr(&env));
-        key.append(&token.to_xdr(&env));
-        env.storage().instance().get(&key).unwrap_or(0)
     }
 
     /// Returns the protocol fee configured on the factory, in basis points.

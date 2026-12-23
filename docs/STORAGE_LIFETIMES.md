@@ -33,7 +33,6 @@ times (cadence math is documented in the shared crate).
 | `PendingUpgrade` | instance | `propose_upgrade`, `cancel_upgrade` | `propose_upgrade` |
 | `PairFeeOverride(pair)` | instance | `set_pair_fee` | `set_pair_fee` |
 | `PairFrozen(pair)` | instance | `freeze_pair`, `unfreeze_pair` | both (`storage::extend_instance_ttl`); entries are **removed** when unfrozen, so an unfreeze leaves no key behind |
-| `protocol_fee_balance` accumulator | instance | `deposit_protocol_fee` | `deposit_protocol_fee` |
 
 Lifetime guarantee: instance entries are extended to ≥ 30 days on every
 mutating entry point, so idle-but-initialized factories never expire. Reads

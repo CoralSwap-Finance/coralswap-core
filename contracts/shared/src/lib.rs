@@ -222,6 +222,11 @@ pub const COMMIT_EXPIRY_HARD_CAP: u32 = 518_400;
 /// Basis-point denominator (100% = 10_000 bps).
 pub const BPS_DENOMINATOR: i128 = 10_000;
 
+/// Maximum protocol fee share, in basis points of the swap fee
+/// (10_000 = the entire swap fee). The factory enforces this bound on its
+/// `fee_bps` configuration value.
+pub const MAX_PROTOCOL_FEE_BPS: u32 = 5_000;
+
 /// Error cases for [`quote_output_amount`] / [`quote_input_amount`].
 /// Each contract maps these onto its own `contracterror` enum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

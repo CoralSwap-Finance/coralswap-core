@@ -919,8 +919,8 @@ mod factory_tests {
     fn test_set_fee_to_fee_too_high_returns_error() {
         let (env, client, _, _, _, fee_to_setter, _) = setup_env();
         let fee_recipient = Address::generate(&env);
-        let result = client.try_set_fee_to(&fee_to_setter, &Some(fee_recipient), &31u32);
-        assert!(result.is_err(), "fee_bps > 30 must return an error");
+        let result = client.try_set_fee_to(&fee_to_setter, &Some(fee_recipient), &5_001u32);
+        assert!(result.is_err(), "fee_bps > 5000 must return an error");
     }
 
     #[test]
