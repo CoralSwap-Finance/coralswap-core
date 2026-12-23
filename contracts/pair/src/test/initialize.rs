@@ -19,6 +19,8 @@ impl MockFactory {
 
 fn setup_env() -> (Env, Address, Address, Address, Address, Address) {
     let env = Env::default();
+    // initialize requires factory authorization (issue #302).
+    env.mock_all_auths();
     let contract_id = env.register(Pair, ());
     let factory = Address::generate(&env);
     let token_a = Address::generate(&env);
@@ -79,6 +81,7 @@ fn identical_tokens_returns_error() {
 fn nested_pool_using_existing_lp_token_returns_error() {
     let env = Env::default();
     let contract_id = env.register(Pair, ());
+    env.mock_all_auths();
     let factory_id = env.register(MockFactory, ());
     let token_b = Address::generate(&env);
     let lp_token = Address::generate(&env);
@@ -159,5 +162,94 @@ fn init_state_is_coherent() {
         assert_eq!(fee.last_fee_update, 0);
         assert!(fee.min_fee_bps <= fee.baseline_fee_bps);
         assert!(fee.baseline_fee_bps <= fee.max_fee_bps);
+    });
+}
+
+#[test]
+fn initialize_without_factory_authorization_fails_and_pair_stays_creatable() {
+    // Issue #302: pair addresses are deterministic, so anyone could call
+    // initialize on the not-yet-created pair address with attacker-chosen
+    // tokens and permanently block the factory from creating that pair.
+    let env = Env::default();
+    let contract_id = env.register(Pair, ());
+    let factory = Address::generate(&env);
+    let token_a = Address::generate(&env);
+    let token_b = Address::generate(&env);
+    let lp_token = Address::generate(&env);
+    let client = PairClient::new(&env, &contract_id);
+
+    // No authorization installed: the griefing call must fail...
+    let result = client.try_initialize(&factory, &token_a, &token_b, &lp_token);
+    assert!(result.is_err(), "unauthorized initialize must fail, got {result:?}");
+
+    // ...and write no state, so the pair is still creatable.
+    env.as_contract(&contract_id, || {
+        assert!(get_pair_state(&env).is_none());
+    });
+
+    // The factory-authorized call then succeeds.
+    env.mock_all_auths();
+    client.initialize(&factory, &token_a, &token_b, &lp_token);
+    env.as_contract(&contract_id, || {
+        let state = get_pair_state(&env).expect("PairStorage missing");
+        assert_eq!(state.factory, factory);
+        assert_eq!(state.token_a, token_a);
+        assert_eq!(state.token_b, token_b);
+    });
+}
+
+/// Stands in for the real factory: `create_pair` deploys the pair and then
+/// calls `initialize` with the factory itself as `factory`.
+#[contract]
+struct FactoryCaller;
+
+#[contractimpl]
+impl FactoryCaller {
+    pub fn is_pair(_env: Env, _pair: Address) -> bool {
+        false
+    }
+
+    pub fn is_lp_token(_env: Env, _token: Address) -> bool {
+        false
+    }
+
+    pub fn create_pair(
+        env: Env,
+        pair: Address,
+        token_a: Address,
+        token_b: Address,
+        lp_token: Address,
+    ) {
+        PairClient::new(&env, &pair).initialize(
+            &env.current_contract_address(),
+            &token_a,
+            &token_b,
+            &lp_token,
+        );
+    }
+}
+
+#[test]
+fn initialize_called_by_the_factory_contract_itself_succeeds() {
+    // No auth mocks at all: a contract already in the invocation tree
+    // satisfies its own require_auth, so Factory::create_pair needs no
+    // extra signature to initialize the pair it just deployed.
+    let env = Env::default();
+    let contract_id = env.register(Pair, ());
+    let factory_id = env.register(FactoryCaller, ());
+    let token_a = Address::generate(&env);
+    let token_b = Address::generate(&env);
+    let lp_token = Address::generate(&env);
+
+    FactoryCallerClient::new(&env, &factory_id).create_pair(
+        &contract_id,
+        &token_a,
+        &token_b,
+        &lp_token,
+    );
+
+    env.as_contract(&contract_id, || {
+        let state = get_pair_state(&env).expect("PairStorage missing");
+        assert_eq!(state.factory, factory_id);
     });
 }
