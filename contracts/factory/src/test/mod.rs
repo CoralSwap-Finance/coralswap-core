@@ -64,7 +64,7 @@ mod factory_tests {
         let signer_1 = Address::generate(&env);
         let signer_2 = Address::generate(&env);
         let signer_3 = Address::generate(&env);
-        let fee_to_setter = Address::generate(&env);
+        let fee_to_setter = signer_1.clone();
 
         // Upload real WASM so deployer().deploy() produces working contracts.
         let pair_wasm = load_wasm("coralswap_pair.wasm");
@@ -786,11 +786,13 @@ mod factory_tests {
     }
 
     #[test]
-    fn test_set_fee_to_setter() {
-        let (env, client, _, _, _, fee_to_setter, _) = setup_env();
+    fn test_fee_to_setter_handoff() {
+        let (_env, client, _, _, _, fee_to_setter, signers) = setup_env();
 
-        let new_setter = Address::generate(&env);
-        client.set_fee_to_setter(&fee_to_setter, &new_setter);
+        let new_setter = signers.get(1).unwrap();
+        client.propose_fee_to_setter(&fee_to_setter, &new_setter);
+        assert_eq!(client.fee_to_setter(), Some(fee_to_setter.clone()));
+        client.accept_fee_to_setter(&new_setter);
         assert_eq!(client.fee_to_setter(), Some(new_setter));
     }
 
@@ -824,7 +826,7 @@ mod factory_tests {
         let outside = Address::generate(&env);
 
         assert!(!signers.contains(&outside), "test address should be outside the signer set");
-        let result = client.try_set_fee_to_setter(&fee_to_setter, &outside);
+        let result = client.try_propose_fee_to_setter(&fee_to_setter, &outside);
 
         assert!(result.is_err(), "changing the setter to a non-signer must be rejected");
     }

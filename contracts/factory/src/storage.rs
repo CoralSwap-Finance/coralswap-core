@@ -45,6 +45,26 @@ pub enum DataKey {
     Proposal(u32),
     /// Monotonic proposal counter; the next ID to assign equals the current value.
     ProposalCount,
+    /// Pending fee setter handoff, stored separately to preserve FactoryStorage layout.
+    PendingFeeToSetter,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct PendingFeeToSetter {
+    pub new_setter: Address,
+}
+
+pub fn get_pending_fee_to_setter(env: &Env) -> Option<PendingFeeToSetter> {
+    env.storage().instance().get(&DataKey::PendingFeeToSetter)
+}
+
+pub fn set_pending_fee_to_setter(env: &Env, pending: &PendingFeeToSetter) {
+    env.storage().instance().set(&DataKey::PendingFeeToSetter, pending);
+}
+
+pub fn remove_pending_fee_to_setter(env: &Env) {
+    env.storage().instance().remove(&DataKey::PendingFeeToSetter);
 }
 
 pub fn is_pair_frozen(env: &Env, pair: &Address) -> bool {

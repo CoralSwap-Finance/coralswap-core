@@ -41,4 +41,8 @@ pub enum FactoryError {
     ProposalNotSucceeded = 24,
     /// The cross-contract execution of a queued proposal's payload failed.
     ProposalExecutionFailed = 25,
+    /// A fee setter handoff is already pending.
+    FeeToSetterAlreadyPending = 26,
+    /// No fee setter handoff is pending.
+    NoPendingFeeToSetter = 27,
 }
