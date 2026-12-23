@@ -3,8 +3,11 @@
 use coralswap_lp_token::{LpToken, LpTokenClient};
 
 use crate::{Pair, PairClient};
+use proptest::prelude::*;
 use soroban_sdk::{
-    contract, contractimpl, contracttype, testutils::Address as _, Address, Env, String,
+    contract, contractimpl, contracttype,
+    testutils::{Address as _, Events as _},
+    Address, Env, String,
 };
 
 // ── Minimal mock token ────────────────────────────────────────────────────────
@@ -105,7 +108,7 @@ fn get_amount_out(amount_in: i128, reserve_in: i128, reserve_out: i128, fee_bps:
 #[test]
 fn test_burn_single_side_exit_token_a() {
     let reserve = 1_000_000_000i128;
-    let (_env, pair_client, token_a, _token_b, lp_client, user, token_a_id, _token_b_id) =
+    let (env, pair_client, token_a, _token_b, lp_client, user, token_a_id, _token_b_id) =
         setup_pair(reserve, reserve);
 
     let lp_amount = 10_000_000i128;
@@ -123,6 +126,7 @@ fn test_burn_single_side_exit_token_a() {
     let expected_total = share_a + swap_out;
 
     let result = pair_client.burn_single_side(&user, &lp_amount, &token_a_id, &1i128);
+    let pair_events = env.events().all().filter_by_contract(&pair_client.address).events().len();
 
     assert_eq!(result, expected_total, "total_out must equal share_a + swap_out");
     assert_eq!(
@@ -130,6 +134,7 @@ fn test_burn_single_side_exit_token_a() {
         expected_total,
         "user's token_a balance must equal total_out"
     );
+    assert_eq!(pair_events, 2, "single-side burn must emit both its swap-leg and burn events");
 }
 
 // 2. Exit into token_b returns correct amount (asymmetric pool)
@@ -321,23 +326,12 @@ fn test_burn_single_side_seed_remains_intact() {
     let reserve = 1_000_000_000i128;
     let (_env, pair_client, _token_a, _token_b, lp_client, user, token_a_id, _token_b_id) =
         setup_pair(reserve, reserve);
+    let supply_before = lp_client.total_supply();
 
-    let user_lp = lp_client.balance(&user);
+    pair_client.burn_single_side(&user, &100_000_000i128, &token_a_id, &1i128);
 
-    // Burn most of user's LP in single-side mode
-    let burn_amount = user_lp - 10_000i128; // Leave a tiny bit
-    let _returned = pair_client.burn_single_side(&user, &burn_amount, &token_a_id, &1i128);
-
-    // Burn the rest
-    let remaining = lp_client.balance(&user);
-    if remaining > 0 {
-        let _final_return = pair_client.burn_single_side(&user, &remaining, &token_a_id, &1i128);
-    }
-
-    // After all burns, seed should still exist
     let final_supply = lp_client.total_supply();
-    assert_eq!(final_supply, MINIMUM_LIQUIDITY, "Seed should remain after all single-side burns");
-
+    assert_eq!(final_supply, supply_before - 100_000_000);
     let contract_balance = lp_client.balance(&pair_client.address);
     assert_eq!(contract_balance, MINIMUM_LIQUIDITY, "Seed should be in the contract");
 }
@@ -537,6 +531,153 @@ fn test_burn_with_stage_ignores_unattributed_transfers() {
 
     // Alice took exactly her stage; the unattributed LP is still there.
     assert_eq!(lp.balance(&pair.address), MINIMUM_LIQUIDITY + 100_000_000);
+}
+
+#[test]
+fn test_last_single_side_exit_cannot_drain_reserves_below_floor() {
+    let reserve = 1_000_000_000i128;
+    let (_env, pair, _token_a, _token_b, lp, user, token_a_id, _token_b_id) =
+        setup_pair(reserve, reserve);
+    let burnable_supply = lp.balance(&user);
+    let supply_before = lp.total_supply();
+
+    assert_eq!(
+        pair.try_burn_single_side(&user, &burnable_supply, &token_a_id, &1),
+        Err(Ok(PairError::DustAmount))
+    );
+    assert_eq!(lp.balance(&user), burnable_supply);
+    assert_eq!(lp.total_supply(), supply_before);
+    assert_eq!(pair.get_reserves().0, reserve);
+}
+
+#[test]
+fn test_single_side_dust_swap_leg_is_rejected() {
+    let reserve = 2_001i128;
+    let (_env, pair, _token_a, _token_b, lp, user, token_a_id, _token_b_id) =
+        setup_pair(reserve, reserve);
+
+    assert_eq!(
+        pair.try_burn_single_side(&user, &1, &token_a_id, &1),
+        Err(Ok(PairError::DustAmount))
+    );
+    assert_eq!(lp.balance(&user), 1_001);
+    assert_eq!(pair.get_reserves().0, reserve);
+}
+
+fn read_fee_state(env: &Env, pair: &PairClient) -> crate::storage::FeeState {
+    env.as_contract(&pair.address, || crate::storage::get_fee_state(env).unwrap())
+}
+
+#[test]
+fn test_single_side_burn_updates_volatility() {
+    let reserve = 1_000_000_000i128;
+    let (env, pair, _token_a, _token_b, _lp, user, token_a_id, _token_b_id) =
+        setup_pair(reserve, reserve);
+    let before = read_fee_state(&env, &pair);
+
+    pair.burn_single_side(&user, &200_000_000, &token_a_id, &1);
+
+    let after = read_fee_state(&env, &pair);
+    assert!(after.vol_accumulator > before.vol_accumulator);
+}
+
+#[test]
+fn test_single_side_fee_state_matches_burn_then_swap() {
+    let reserve = 1_000_000_000i128;
+    let (env_single, pair_single, _ta, _tb, _lp_single, user_single, token_a_single, _) =
+        setup_pair(reserve, reserve);
+    let (env_separate, pair_separate, _ta2, tb2, lp_separate, user_separate, _, _) =
+        setup_pair(reserve, reserve);
+    let lp_amount = 200_000_000i128;
+    pair_single.burn_single_side(&user_single, &lp_amount, &token_a_single, &1);
+    let single_state = read_fee_state(&env_single, &pair_single);
+
+    lp_separate.transfer(&user_separate, &pair_separate.address, &lp_amount);
+    let (_share_a, share_b) = pair_separate.burn(&user_separate);
+    let (reserve_a_after_burn, reserve_b_after_burn, _) = pair_separate.get_reserves();
+    tb2.transfer(&user_separate, &pair_separate.address, &share_b);
+    let swap_out = get_amount_out(share_b, reserve_b_after_burn, reserve_a_after_burn, 30);
+    pair_separate.swap(&swap_out, &0, &user_separate);
+    let separate_state = read_fee_state(&env_separate, &pair_separate);
+
+    assert_eq!(
+        (
+            single_state.vol_accumulator,
+            single_state.ema_alpha,
+            single_state.baseline_fee_bps,
+            single_state.min_fee_bps,
+            single_state.max_fee_bps,
+            single_state.ramp_up_multiplier,
+            single_state.cooldown_divisor,
+            single_state.last_fee_update,
+            single_state.decay_threshold_blocks,
+            single_state.stale_threshold,
+        ),
+        (
+            separate_state.vol_accumulator,
+            separate_state.ema_alpha,
+            separate_state.baseline_fee_bps,
+            separate_state.min_fee_bps,
+            separate_state.max_fee_bps,
+            separate_state.ramp_up_multiplier,
+            separate_state.cooldown_divisor,
+            separate_state.last_fee_update,
+            separate_state.decay_threshold_blocks,
+            separate_state.stale_threshold,
+        )
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+    #[test]
+    fn burn_single_side_preserves_k_and_balance_reserve_equality(
+        reserve_a in 2_000_000i128..20_000_000i128,
+        reserve_b in 2_000_000i128..20_000_000i128,
+        exit_bps in 100i128..1_500i128,
+        prefer_a in any::<bool>(),
+    ) {
+        let (_env, pair, token_a, token_b, lp, user, token_a_id, token_b_id) =
+            setup_pair(reserve_a, reserve_b);
+        let burnable_supply = lp.total_supply() - MINIMUM_LIQUIDITY;
+        let lp_amount = burnable_supply * exit_bps / 10_000;
+        let share_a = lp_amount * reserve_a / burnable_supply;
+        let share_b = lp_amount * reserve_b / burnable_supply;
+        let (preferred_share, unwanted_share) = if prefer_a {
+            (share_a, share_b)
+        } else {
+            (share_b, share_a)
+        };
+        let preferred_token = if prefer_a { token_a_id } else { token_b_id };
+
+        let total_out = pair.burn_single_side(&user, &lp_amount, &preferred_token, &1);
+        let swap_out = total_out - preferred_share;
+        let (final_a, final_b, _) = pair.get_reserves();
+
+        prop_assert_eq!(token_a.balance(&pair.address), final_a);
+        prop_assert_eq!(token_b.balance(&pair.address), final_b);
+
+        let reserve_a_post_burn = reserve_a - share_a;
+        let reserve_b_post_burn = reserve_b - share_b;
+        let adjusted_a = if prefer_a {
+            final_a * 10_000
+        } else {
+            final_a * 10_000 - share_a * 30
+        };
+        let adjusted_b = if prefer_a {
+            final_b * 10_000 - share_b * 30
+        } else {
+            final_b * 10_000
+        };
+        let k_before = reserve_a_post_burn * reserve_b_post_burn * 100_000_000;
+        let k_after = adjusted_a * adjusted_b;
+        prop_assert!(k_after >= k_before, "swap leg must preserve fee-adjusted K");
+        prop_assert!(swap_out > 0);
+        prop_assert!(final_a >= coralswap_shared::MINIMUM_RESERVE);
+        prop_assert!(final_b >= coralswap_shared::MINIMUM_RESERVE);
+        prop_assert!(unwanted_share > 0);
+    }
 }
 
 #[test]
