@@ -234,9 +234,20 @@ stellar keys fund deployer --network testnet
 
 Common causes:
 
-- **Already initialized**: The Factory or Router `initialize` function has a double-init guard. Check if the contract is already initialized before calling.
+- **Already initialized**: Check if the contract is already initialized before calling. The Router does not have a double-init guard - anyone can initialize it with their own factory between the factory and router initialization transactions (see issue #290).
 - **Insufficient gas**: Increase the fee with `--fee <stroops>` (e.g., `--fee 1000000`).
 - **Wrong network**: Verify you're targeting the correct network in your command.
+
+### Computing WASM hashes locally
+
+You can compute WASM hashes locally using `sha256sum` instead of uploading to get the hash:
+
+```bash
+# Compute hash locally (much faster than uploading)
+sha256sum target/wasm32v1-none/release/coralswap_factory.wasm
+```
+
+This gives you the same hash that `stellar contract install` would return, without requiring network access.
 
 ### `error: wasm32v1-none target not installed`
 
