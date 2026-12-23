@@ -3,6 +3,7 @@
 use soroban_sdk::{token::TokenClient, Address, Bytes, Env};
 
 use coralswap_flash_receiver_interface::FlashReceiverClient;
+use ethnum::U256;
 
 use crate::{
     errors::PairError,
@@ -131,7 +132,9 @@ pub fn execute_flash_loan(
     }
 
     // Snapshot pre-loan constant-product invariant k = reserve_a * reserve_b.
-    let pre_k = state.reserve_a.checked_mul(state.reserve_b).ok_or(PairError::Overflow)?;
+    let pre_k = U256::from(state.reserve_a as u128)
+        .checked_mul(U256::from(state.reserve_b as u128))
+        .ok_or(PairError::Overflow)?;
 
     // -----------------------------------------------------------------------
     // 3. Reentrancy guard — RAII, released automatically on every exit path
@@ -243,13 +246,13 @@ pub fn execute_flash_loan(
     // -----------------------------------------------------------------------
 
     // post_k must be >= pre_k; the fee income ensures this when repaid.
-    let post_k = state.reserve_a.checked_mul(state.reserve_b).ok_or(PairError::Overflow)?;
+    let post_k = U256::from(state.reserve_a as u128)
+        .checked_mul(U256::from(state.reserve_b as u128))
+        .ok_or(PairError::Overflow)?;
 
     if post_k < pre_k {
         return Err(PairError::InvalidK);
     }
-
-    state.k_last = post_k;
 
     // -----------------------------------------------------------------------
     // 10. Persist updated reserves and emit event

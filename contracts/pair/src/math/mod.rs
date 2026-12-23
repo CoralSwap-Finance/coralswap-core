@@ -102,12 +102,95 @@ pub fn get_amount_out(
 /// Returns the raw liquidity value; callers still enforce `> 0`.
 ///
 /// # Errors
-/// - `PairError::Overflow` if the product overflows.
+/// - `PairError::InvalidInput` if either amount is negative.
+/// - `PairError::Overflow` if the U256 product cannot be represented.
 /// - `PairError::InsufficientLiquidityMinted` if subtracting the locked
 ///   minimum liquidity underflows (deposit too small).
 pub fn initial_liquidity(amount_a: i128, amount_b: i128) -> Result<i128, PairError> {
-    let product = amount_a.checked_mul(amount_b).ok_or(PairError::Overflow)?;
-    sqrt(product).checked_sub(MINIMUM_LIQUIDITY).ok_or(PairError::InsufficientLiquidityMinted)
+    if amount_a < 0 || amount_b < 0 {
+        return Err(PairError::InvalidInput);
+    }
+
+    let product = U256::from(amount_a as u128)
+        .checked_mul(U256::from(amount_b as u128))
+        .ok_or(PairError::Overflow)?;
+    let liquidity = sqrt_u256(product);
+    let liquidity = i128::try_from(liquidity.as_u128()).map_err(|_| PairError::Overflow)?;
+    liquidity.checked_sub(MINIMUM_LIQUIDITY).ok_or(PairError::InsufficientLiquidityMinted)
+}
+
+/// Checks the fee-adjusted constant-product invariant:
+/// `(balance_a * BPS - in_a * fee) * (balance_b * BPS - in_b * fee)
+/// >= reserve_a * reserve_b * BPS^2`.
+///
+/// The comparison remains exact without overflowing when reserves are larger
+/// than the native i128 product range.
+pub fn k_holds(
+    balance_a: i128,
+    balance_b: i128,
+    in_a: i128,
+    in_b: i128,
+    reserve_a: i128,
+    reserve_b: i128,
+    fee_bps: u32,
+) -> Result<bool, PairError> {
+    if [balance_a, balance_b, in_a, in_b, reserve_a, reserve_b].iter().any(|value| *value < 0)
+        || fee_bps > BPS_DENOMINATOR as u32
+    {
+        return Err(PairError::InvalidInput);
+    }
+
+    let scale = U256::from(BPS_DENOMINATOR as u128);
+    let fee = U256::from(fee_bps as u128);
+    let balance_a_scaled = U256::from(balance_a as u128)
+        .checked_mul(scale)
+        .ok_or(PairError::Overflow)?;
+    let balance_b_scaled = U256::from(balance_b as u128)
+        .checked_mul(scale)
+        .ok_or(PairError::Overflow)?;
+    let deduction_a =
+        U256::from(in_a as u128).checked_mul(fee).ok_or(PairError::Overflow)?;
+    let deduction_b =
+        U256::from(in_b as u128).checked_mul(fee).ok_or(PairError::Overflow)?;
+    if deduction_a > balance_a_scaled || deduction_b > balance_b_scaled {
+        return Ok(false);
+    }
+
+    let adjusted_a = balance_a_scaled - deduction_a;
+    let adjusted_b = balance_b_scaled - deduction_b;
+
+    // Divide both scaled terms into whole and fractional parts. This lets the
+    // exact product comparison fit in U256 without constructing a 282-bit
+    // product for the two BPS-scaled values.
+    let quotient_a = adjusted_a / scale;
+    let quotient_b = adjusted_b / scale;
+    let remainder_a = adjusted_a % scale;
+    let remainder_b = adjusted_b % scale;
+    let adjusted_product = quotient_a.checked_mul(quotient_b).ok_or(PairError::Overflow)?;
+    let reserve_product = U256::from(reserve_a as u128)
+        .checked_mul(U256::from(reserve_b as u128))
+        .ok_or(PairError::Overflow)?;
+
+    if adjusted_product >= reserve_product {
+        return Ok(true);
+    }
+
+    let deficit = reserve_product - adjusted_product;
+    let fractional_product = quotient_a
+        .checked_mul(remainder_b)
+        .and_then(|value| value.checked_add(quotient_b.checked_mul(remainder_a)?))
+        .and_then(|value| value.checked_mul(scale))
+        .and_then(|value| value.checked_add(remainder_a.checked_mul(remainder_b)?))
+        .ok_or(PairError::Overflow)?;
+    if deficit > fractional_product {
+        return Ok(false);
+    }
+    let scaled_deficit = deficit
+        .checked_mul(scale)
+        .and_then(|value| value.checked_mul(scale))
+        .ok_or(PairError::Overflow)?;
+
+    Ok(fractional_product >= scaled_deficit)
 }
 
 /// LP tokens minted for a subsequent proportional deposit given the current

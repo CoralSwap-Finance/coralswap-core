@@ -26,6 +26,7 @@ mod dynamic_fee;
 mod flash_loan;
 mod frozen;
 mod initialize;
+mod k_invariant;
 mod lp_pause;
 mod mint;
 mod mint_single_side;

@@ -10,7 +10,6 @@ pub struct PairStorage {
     pub reserve_a: i128,
     pub reserve_b: i128,
     pub block_timestamp_last: u64,
-    pub k_last: i128,
 }
 
 #[contracttype]

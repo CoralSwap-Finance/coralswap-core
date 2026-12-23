@@ -132,6 +132,20 @@ fn swap_succeeds_with_override_set() {
 }
 
 #[test]
+fn swap_falls_back_to_dynamic_fee_for_invalid_overrides() {
+    for fee in [10_000u32, 10_001u32] {
+        let h = setup_harness();
+        MockFactoryClient::new(&h.env, &h.factory).set(&h.pair, &fee);
+
+        let pair_client = PairClient::new(&h.env, &h.pair);
+        let user = Address::generate(&h.env);
+        StellarAssetClient::new(&h.env, &h.token_a).mint(&user, &100_000_i128);
+        TokenClient::new(&h.env, &h.token_a).transfer(&user, &h.pair, &10_000_i128);
+        assert_eq!(pair_client.try_swap(&0, &5_000_i128, &user), Ok(Ok(())));
+    }
+}
+
+#[test]
 fn swap_uses_dynamic_fee_when_no_override() {
     let h = setup_harness();
 
