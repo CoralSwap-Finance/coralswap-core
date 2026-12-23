@@ -37,6 +37,8 @@ pub enum PairError {
     LpTokenRejected = 124,
     /// This pool is frozen by the factory admin (incident response).
     ContractFrozen = 125,
+    /// The factory fee recipient is unavailable for protocol-fee collection.
+    FeeToUnavailable = 126,
 }
 
 #[contracterror]

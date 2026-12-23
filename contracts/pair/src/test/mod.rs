@@ -31,6 +31,7 @@ mod mint;
 mod mint_single_side;
 mod oracle;
 mod pair_fee_override;
+mod protocol_fees;
 mod reentrancy;
 mod set_stale_threshold;
 mod single_side_math;

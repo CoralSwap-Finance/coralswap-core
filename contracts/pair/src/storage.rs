@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, Address, Env};
+use soroban_sdk::{contracttype, Address, Env, Symbol};
 
 #[contracttype]
 #[derive(Clone, Debug)]
@@ -94,8 +94,12 @@ pub struct OracleState {
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct ProtocolFeeState {
+    /// Accrued protocol fees retained by the pair and excluded from reserves.
     pub fee_a: i128,
     pub fee_b: i128,
+    /// Cumulative amounts already transferred to the factory's fee recipient.
+    pub collected_a: i128,
+    pub collected_b: i128,
 }
 
 /// Storage keys for all persistent contract state.
@@ -233,15 +237,22 @@ pub fn set_reentrancy_guard(env: &Env, guard: &ReentrancyGuard) {
 // -----------------------------------------------------------------------
 // ProtocolFeeState helpers
 // -----------------------------------------------------------------------
-#[allow(dead_code)]
 pub fn get_protocol_fee_state(env: &Env) -> ProtocolFeeState {
-    env.storage()
-        .instance()
-        .get(&DataKey::ProtocolFeeState)
-        .unwrap_or(ProtocolFeeState { fee_a: 0, fee_b: 0 })
+    let instance = env.storage().instance();
+    if let Some(state) = instance.get(&DataKey::ProtocolFeeState) {
+        return state;
+    }
+
+    // Older pair deployments stored cumulative collected totals under these
+    // symbols. Preserve those totals while moving new writes to the typed key.
+    ProtocolFeeState {
+        fee_a: 0,
+        fee_b: 0,
+        collected_a: instance.get(&Symbol::new(env, "ProtocolFeeA")).unwrap_or(0),
+        collected_b: instance.get(&Symbol::new(env, "ProtocolFeeB")).unwrap_or(0),
+    }
 }
 
-#[allow(dead_code)]
 pub fn set_protocol_fee_state(env: &Env, state: &ProtocolFeeState) {
     env.storage().instance().set(&DataKey::ProtocolFeeState, state);
 }

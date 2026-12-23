@@ -8,7 +8,10 @@ use crate::{
     errors::PairError,
     events::PairEvents,
     reentrancy,
-    storage::{get_fee_state, get_pair_state, set_pair_state},
+    storage::{
+        get_fee_state, get_pair_state, get_protocol_fee_state, set_pair_state,
+        set_protocol_fee_state,
+    },
 };
 
 /// Minimum flash-loan fee in basis points (0.05%).
@@ -76,7 +79,8 @@ pub fn compute_flash_fee(
 ///    borrowed token.  Repaying *more* than required is accepted: the surplus
 ///    is not refunded, it stays in the pool (see step 6), while repaying even
 ///    one stroop less than the fee aborts with `FlashLoanNotRepaid`.
-/// 6. **Reserve update** — set reserves to post-callback balances.
+/// 6. **Reserve update** — accrue the protocol share and set reserves to the
+///    post-callback balances less accrued protocol fees.
 /// 7. **k-invariant** — `post_k >= pre_k`; reverts on violation.
 /// 8. **Persist + emit** — write updated state, publish event.
 /// 9. **Release lock**.
@@ -199,8 +203,15 @@ pub fn execute_flash_loan(
     // 7. Repayment verification
     // -----------------------------------------------------------------------
 
-    let new_balance_a = TokenClient::new(env, &state.token_a).balance(&contract);
-    let new_balance_b = TokenClient::new(env, &state.token_b).balance(&contract);
+    let mut protocol_fees = get_protocol_fee_state(env);
+    let new_balance_a = TokenClient::new(env, &state.token_a)
+        .balance(&contract)
+        .checked_sub(protocol_fees.fee_a)
+        .ok_or(PairError::Overflow)?;
+    let new_balance_b = TokenClient::new(env, &state.token_b)
+        .balance(&contract)
+        .checked_sub(protocol_fees.fee_b)
+        .ok_or(PairError::Overflow)?;
 
     // Each borrowed token's new balance must be >= old_reserve + fee.
     // Net effect: the pool gains exactly `fee` per token (or more).
@@ -226,17 +237,37 @@ pub fn execute_flash_loan(
     // 8. Reserve update (Issue #351: sync to actual balances)
     // -----------------------------------------------------------------------
 
-    // Reserves track the *actual* token balances, so an overpaid surplus is
-    // credited to the pool rather than refunded to the receiver: it raises
-    // `k` below and accrues to LPs.
+    // Reserves track the LP-owned balances, excluding accrued protocol fees.
+    // An overpaid surplus is credited to the pool rather than refunded to the
+    // receiver, net of the protocol share.
     //
     // This sync handles direct transfers made during the callback: if someone
     // donates tokens to the pair while the flash loan is in progress, those
     // tokens are captured in the balances above and become part of the pool's
-    // reserves. This prevents "reserve dilution" — the reserves always match
-    // the actual holdings, so subsequent operations work with correct state.
-    state.reserve_a = new_balance_a;
-    state.reserve_b = new_balance_b;
+    // reserves. Existing accrued fees are removed from the observed balances
+    // so they cannot be mistaken for reserves or repayment.
+    let protocol_fee_bps = crate::get_protocol_fee_bps(env, &state.factory);
+    let protocol_fee_a = if fee_a > 0 && protocol_fee_bps > 0 {
+        crate::fee_share(fee_a, protocol_fee_bps as i128, 10_000)?
+    } else {
+        0
+    };
+    let protocol_fee_b = if fee_b > 0 && protocol_fee_bps > 0 {
+        crate::fee_share(fee_b, protocol_fee_bps as i128, 10_000)?
+    } else {
+        0
+    };
+
+    protocol_fees.fee_a =
+        protocol_fees.fee_a.checked_add(protocol_fee_a).ok_or(PairError::Overflow)?;
+    protocol_fees.fee_b =
+        protocol_fees.fee_b.checked_add(protocol_fee_b).ok_or(PairError::Overflow)?;
+    if protocol_fee_a > 0 || protocol_fee_b > 0 {
+        set_protocol_fee_state(env, &protocol_fees);
+    }
+
+    state.reserve_a = new_balance_a.checked_sub(protocol_fee_a).ok_or(PairError::Overflow)?;
+    state.reserve_b = new_balance_b.checked_sub(protocol_fee_b).ok_or(PairError::Overflow)?;
 
     // -----------------------------------------------------------------------
     // 9. k-invariant check
