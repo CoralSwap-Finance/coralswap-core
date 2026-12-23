@@ -413,6 +413,8 @@ name = "coralswap-shared"
 version = "0.1.0"
 dependencies = [
  "ethnum",
+ "num-bigint",
+ "proptest",
  "soroban-sdk",
 ]
 
