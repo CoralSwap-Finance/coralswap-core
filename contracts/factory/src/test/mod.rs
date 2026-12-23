@@ -11,11 +11,31 @@ mod factory_tests {
     use coralswap_shared::auth_args;
     use coralswap_shared::test_support as auth;
     use soroban_sdk::{
-        symbol_short, testutils::Address as _, testutils::Events, Address, Bytes, BytesN, IntoVal,
-        TryFromVal, Val, Vec,
+        contract, contractimpl, symbol_short, testutils::Address as _, testutils::Events, Address,
+        Bytes, BytesN, IntoVal, String, TryFromVal, Val, Vec,
     };
     use std::fs;
     use std::path::PathBuf;
+
+    #[contract]
+    struct MetadataToken;
+
+    #[contractimpl]
+    impl MetadataToken {
+        pub fn set_symbol(env: Env, symbol: String) {
+            env.storage().instance().set(&symbol_short!("sym"), &symbol);
+        }
+
+        pub fn symbol(env: Env) -> String {
+            env.storage().instance().get(&symbol_short!("sym")).expect("test symbol is set")
+        }
+    }
+
+    fn register_metadata_token(env: &Env, symbol: &str) -> Address {
+        let token = env.register(MetadataToken, ());
+        MetadataTokenClient::new(env, &token).set_symbol(&String::from_str(env, symbol));
+        token
+    }
 
     /// Asserts that the events emitted by the last contract invocation are
     /// exactly `expected`, in order, as `(topics, data)` pairs published by the
@@ -88,6 +108,36 @@ mod factory_tests {
         let token_b = Address::generate(&env);
 
         (env, client, token_a, token_b, factory_address, fee_to_setter, signers)
+    }
+
+    fn setup_env_for_metadata_test<'a>() -> (Env, FactoryClient<'a>) {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let factory_address = env.register(Factory, ());
+        let client = FactoryClient::new(&env, &factory_address);
+        let signers = Vec::from_array(
+            &env,
+            [Address::generate(&env), Address::generate(&env), Address::generate(&env)],
+        );
+        let fee_to_setter = signers.get(2).unwrap();
+
+        let pair_wasm = load_wasm("coralswap_pair.wasm");
+        let lp_token_wasm = load_wasm("coralswap_lp_token.wasm");
+        let pair_wasm_hash =
+            env.deployer().upload_contract_wasm(Bytes::from_slice(&env, &pair_wasm));
+        let lp_token_wasm_hash =
+            env.deployer().upload_contract_wasm(Bytes::from_slice(&env, &lp_token_wasm));
+
+        client.initialize(
+            &signers,
+            &pair_wasm_hash,
+            &pair_wasm_hash,
+            &lp_token_wasm_hash,
+            &fee_to_setter,
+        );
+
+        (env, client)
     }
 
     // ---------- Happy path ----------
@@ -374,6 +424,32 @@ mod factory_tests {
         assert_eq!(lp_client.name(), expected_name);
         assert_eq!(lp_client.symbol(), expected_symbol);
         assert_eq!(lp_client.decimals(), coralswap_shared::LP_DECIMALS);
+    }
+
+    #[test]
+    fn test_create_pair_real_wasm_uses_underlying_token_symbols() {
+        let (env, client) = setup_env_for_metadata_test();
+        let token_a = register_metadata_token(&env, "xlm!");
+        let token_b = register_metadata_token(&env, "u$dc");
+
+        let pair_addr = client.create_pair(&token_a, &token_b);
+        let pair_client = PairClient::new(&env, &pair_addr);
+        let lp_addr = pair_client.lp_token();
+        let lp_client = crate::LpTokenClient::new(&env, &lp_addr);
+        let (expected_name, expected_symbol) =
+            coralswap_shared::derive_lp_metadata(&env, &token_a, &token_b);
+
+        assert_eq!(lp_client.name(), expected_name);
+        assert_eq!(lp_client.symbol(), expected_symbol);
+        assert!(lp_client.name().len() <= 32);
+        assert!(lp_client.symbol().len() <= 32);
+        let name_bytes: std::vec::Vec<u8> = lp_client.name().to_bytes().iter().collect();
+        let symbol_bytes: std::vec::Vec<u8> = lp_client.symbol().to_bytes().iter().collect();
+        assert!(name_bytes.windows(3).any(|window| window == b"XLM"));
+        assert!(name_bytes.windows(3).any(|window| window == b"UDC"));
+        assert!(symbol_bytes.windows(3).any(|window| window == b"XLM"));
+        assert!(symbol_bytes.windows(3).any(|window| window == b"UDC"));
+        assert!(symbol_bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-'));
     }
 
     #[test]
