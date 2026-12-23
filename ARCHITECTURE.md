@@ -126,11 +126,13 @@ A SEP-41 compliant fungible token contract.
 - Supports `transfer`, `transfer_from`, `approve`, and `permit` (off-chain signature approval).
 - Admin can `pause`/`unpause` all token operations and transfer the admin role.
 - **Deterministic Pair-Derived Metadata**:
-  - Factory deploys LP tokens with deterministic metadata derived from canonical pair tokens:
-    - **Name**: `CORAL-SWAP-LP-<HEX8>` (e.g., `CORAL-SWAP-LP-3F8B1A2C`, 22 characters, <= 32)
-    - **Symbol**: `CLP-<HEX8>` (e.g., `CLP-3F8B1A2C`, 12 characters, <= 32)
-    - **Decimals**: `7` (matches SAC Stellar-asset precision)
-  - `<HEX8>` is the first 8 uppercase hexadecimal characters of `SHA-256(canonical_token_0 || canonical_token_1)`.
+  - When both underlying token contracts expose a usable SEP-41 `symbol()`, the Factory sanitizes each to uppercase ASCII letters/digits and truncates each token symbol to fit:
+    - **Name**: `LP-<TOKEN0>-<TOKEN1>-<HASH16>` (up to 5 characters per token symbol; max 32 characters)
+    - **Symbol**: `<TOKEN0>-<TOKEN1>-<HASH16>` (up to 7 characters per token symbol; max 32 characters)
+  - `<HASH16>` is the first 16 uppercase hexadecimal characters of `SHA-256(XDR(canonical_token_0) || XDR(canonical_token_1))`.
+  - If either symbol call fails or sanitizes to empty, metadata falls back to `name = LP-<HASH29>` and `symbol = <HASH32>`, using longer portions of the same address hash.
+  - **Decimals**: `7` (matches SAC Stellar-asset precision).
+  - Token metadata is descriptive only, not an identity check. Integrators must verify LP tokens with `Factory::is_lp_token` and use the registered pair address; matching names or symbols is not proof of authenticity.
   - Backward compatibility: custom parameters passed to `LpToken::initialize` are respected if provided. If empty strings are provided, values fall back to defaults.
 
 ### Router

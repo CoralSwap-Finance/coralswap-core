@@ -166,10 +166,8 @@ impl Factory {
         // The pair is the sole LP token minter. Initialize the freshly
         // deployed token before exposing the pair so the first liquidity mint
         // cannot fail with an uninitialized-token error.
-        // LP metadata standardization (issue #396):
-        // 7 decimals matches SAC Stellar-asset precision; name and symbol are
-        // deterministically derived from canonical token pair addresses:
-        // Name: CORAL-SWAP-LP-<HEX8>, Symbol: CLP-<HEX8>.
+        // Metadata includes sanitized underlying token symbols and a longer
+        // address hash; it is descriptive, not an identity check.
         let (lp_name, lp_symbol) = coralswap_shared::derive_lp_metadata(&env, &token_0, &token_1);
         let lp_token_client = LpTokenClient::new(&env, &lp_token_address);
         lp_token_client

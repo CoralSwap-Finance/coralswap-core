@@ -24,8 +24,11 @@
 //! ([`FACTORY_INSTANCE_THRESHOLD`] / [`FACTORY_INSTANCE_BUMP_AMOUNT`]) since
 //! it stores the pair registry.
 
+#[cfg(test)]
+extern crate std;
+
 use ethnum::U256;
-use soroban_sdk::{xdr::ToXdr, Address, Bytes, Env, String};
+use soroban_sdk::{contractclient, xdr::ToXdr, Address, Bytes, Env, String};
 
 // ─────────────────────────────────────────────
 // LP metadata defaults & derivation (issues #392, #396)
@@ -41,20 +44,66 @@ pub const LP_NAME: &str = "Coral LP";
 /// Fallback LP-token symbol when not pair-derived.
 pub const LP_SYMBOL: &str = "CLP";
 
-/// Standard prefix for pair-derived LP token names.
-pub const LP_NAME_PREFIX: &str = "CORAL-SWAP-LP-";
+#[contractclient(name = "TokenMetadataClient")]
+#[allow(dead_code)]
+trait TokenMetadataInterface {
+    fn symbol(env: Env) -> String;
+}
 
-/// Standard prefix for pair-derived LP token symbols.
-pub const LP_SYMBOL_PREFIX: &str = "CLP-";
+#[derive(Clone, Copy)]
+struct SanitizedTokenSymbol {
+    bytes: [u8; 7],
+    len: usize,
+}
 
-/// Derives deterministic pair metadata `(name, symbol)` from token pair addresses.
+fn token_symbol(env: &Env, token: &Address) -> Option<SanitizedTokenSymbol> {
+    let symbol = TokenMetadataClient::new(env, token).try_symbol().ok()?.ok()?;
+    let raw = symbol.to_bytes();
+    let mut sanitized = SanitizedTokenSymbol { bytes: [0; 7], len: 0 };
+
+    for byte in raw.iter() {
+        let safe_byte = match byte {
+            b'A'..=b'Z' | b'0'..=b'9' => byte,
+            b'a'..=b'z' => byte - b'a' + b'A',
+            _ => continue,
+        };
+        if sanitized.len == sanitized.bytes.len() {
+            break;
+        }
+        sanitized.bytes[sanitized.len] = safe_byte;
+        sanitized.len += 1;
+    }
+
+    (sanitized.len > 0).then_some(sanitized)
+}
+
+fn append_symbol_part(
+    output: &mut [u8; 32],
+    cursor: &mut usize,
+    symbol: SanitizedTokenSymbol,
+    max_len: usize,
+) {
+    let len = symbol.len.min(max_len);
+    output[*cursor..*cursor + len].copy_from_slice(&symbol.bytes[..len]);
+    *cursor += len;
+}
+
+fn hash_hex(hash: &[u8; 32]) -> [u8; 64] {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let mut hex = [0; 64];
+    for (index, byte) in hash.iter().enumerate() {
+        hex[index * 2] = HEX_DIGITS[(byte >> 4) as usize];
+        hex[index * 2 + 1] = HEX_DIGITS[(byte & 0x0F) as usize];
+    }
+    hex
+}
+
+/// Derives deterministic LP metadata from canonical token addresses.
 ///
-/// Standardizes LP token identification for wallets and indexers (issue #396):
-/// - Name: `CORAL-SWAP-LP-<HEX8>` (22 characters, <= 32 char limit)
-/// - Symbol: `CLP-<HEX8>` (12 characters, <= 32 char limit)
-///
-/// `<HEX8>` is the first 8 uppercase hexadecimal characters of the SHA-256 hash
-/// of the canonical token pair addresses (`token_0 || token_1` where `token_0 < token_1`).
+/// If both token contracts expose a usable SEP-41 symbol, the LP name and
+/// symbol include sanitized token symbols and a 64-bit hash suffix. If either
+/// symbol call fails or sanitizes to empty, metadata uses a longer address hash
+/// instead. All metadata stays within the 32-character SEP-41 limit.
 pub fn derive_lp_metadata(env: &Env, token_a: &Address, token_b: &Address) -> (String, String) {
     let (t0, t1) = if token_a < token_b { (token_a, token_b) } else { (token_b, token_a) };
 
@@ -62,27 +111,40 @@ pub fn derive_lp_metadata(env: &Env, token_a: &Address, token_b: &Address) -> (S
     salt_data.append(&t0.clone().to_xdr(env));
     salt_data.append(&t1.clone().to_xdr(env));
     let hash: soroban_sdk::BytesN<32> = env.crypto().sha256(&salt_data).into();
-    let hash_array = hash.to_array();
+    let hex = hash_hex(&hash.to_array());
 
-    const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
-    let mut hex_bytes = [0u8; 8];
-    for i in 0..4 {
-        let byte = hash_array[i];
-        hex_bytes[i * 2] = HEX_DIGITS[(byte >> 4) as usize];
-        hex_bytes[i * 2 + 1] = HEX_DIGITS[(byte & 0x0F) as usize];
+    if let (Some(symbol_0), Some(symbol_1)) = (token_symbol(env, t0), token_symbol(env, t1)) {
+        let mut name = [0; 32];
+        let mut name_len = 0;
+        name[..3].copy_from_slice(b"LP-");
+        name_len += 3;
+        append_symbol_part(&mut name, &mut name_len, symbol_0, 5);
+        name[name_len] = b'-';
+        name_len += 1;
+        append_symbol_part(&mut name, &mut name_len, symbol_1, 5);
+        name[name_len] = b'-';
+        name_len += 1;
+        name[name_len..name_len + 16].copy_from_slice(&hex[..16]);
+        name_len += 16;
+
+        let mut symbol = [0; 32];
+        let mut symbol_len = 0;
+        append_symbol_part(&mut symbol, &mut symbol_len, symbol_0, 7);
+        symbol[symbol_len] = b'-';
+        symbol_len += 1;
+        append_symbol_part(&mut symbol, &mut symbol_len, symbol_1, 7);
+        symbol[symbol_len] = b'-';
+        symbol_len += 1;
+        symbol[symbol_len..symbol_len + 16].copy_from_slice(&hex[..16]);
+        symbol_len += 16;
+
+        (String::from_bytes(env, &name[..name_len]), String::from_bytes(env, &symbol[..symbol_len]))
+    } else {
+        let mut name = [0; 32];
+        name[..3].copy_from_slice(b"LP-");
+        name[3..].copy_from_slice(&hex[..29]);
+        (String::from_bytes(env, &name), String::from_bytes(env, &hex[..32]))
     }
-
-    let mut name_buf = [0u8; 22];
-    name_buf[..14].copy_from_slice(b"CORAL-SWAP-LP-");
-    name_buf[14..22].copy_from_slice(&hex_bytes);
-    let name_str = core::str::from_utf8(&name_buf).unwrap_or("CORAL-SWAP-LP");
-
-    let mut symbol_buf = [0u8; 12];
-    symbol_buf[..4].copy_from_slice(b"CLP-");
-    symbol_buf[4..12].copy_from_slice(&hex_bytes);
-    let symbol_str = core::str::from_utf8(&symbol_buf).unwrap_or("CLP");
-
-    (String::from_str(env, name_str), String::from_str(env, symbol_str))
 }
 
 // ─────────────────────────────────────────────
@@ -333,24 +395,41 @@ pub mod test_support;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{contract, contractimpl, symbol_short, testutils::Address as _, Env, String};
+
+    #[contract]
+    struct MetadataToken;
+
+    #[contractimpl]
+    impl MetadataToken {
+        pub fn set_symbol(env: Env, symbol: String) {
+            env.storage().instance().set(&symbol_short!("sym"), &symbol);
+        }
+
+        pub fn symbol(env: Env) -> String {
+            env.storage().instance().get(&symbol_short!("sym")).expect("test symbol is set")
+        }
+    }
+
+    fn register_token(env: &Env, symbol: &str) -> Address {
+        let address = env.register(MetadataToken, ());
+        MetadataTokenClient::new(env, &address).set_symbol(&String::from_str(env, symbol));
+        address
+    }
 
     #[test]
     fn test_derive_lp_metadata_deterministic_and_order_independent() {
         let env = Env::default();
-        let token_a = Address::generate(&env);
-        let token_b = Address::generate(&env);
+        let token_a = register_token(&env, "XLM");
+        let token_b = register_token(&env, "USDC");
 
         let (name_1, symbol_1) = derive_lp_metadata(&env, &token_a, &token_b);
         let (name_2, symbol_2) = derive_lp_metadata(&env, &token_b, &token_a);
 
         assert_eq!(name_1, name_2);
         assert_eq!(symbol_1, symbol_2);
-
-        // Name format: CORAL-SWAP-LP-<HEX8> (length 22 <= 32)
-        assert_eq!(name_1.len(), 22);
-        // Symbol format: CLP-<HEX8> (length 12 <= 32)
-        assert_eq!(symbol_1.len(), 12);
+        assert!(name_1.len() <= 32);
+        assert!(symbol_1.len() <= 32);
     }
 
     #[test]
@@ -365,6 +444,88 @@ mod tests {
 
         assert_ne!(name_ab, name_ac);
         assert_ne!(symbol_ab, symbol_ac);
+    }
+
+    #[test]
+    fn test_derive_lp_metadata_uses_sanitized_truncated_token_symbols() {
+        let env = Env::default();
+        let token_a = register_token(&env, "☃a!bcdefghijkl");
+        let token_b = register_token(&env, "usdc");
+
+        let (name, symbol) = derive_lp_metadata(&env, &token_a, &token_b);
+        let name_bytes: std::vec::Vec<u8> = name.to_bytes().iter().collect();
+        let symbol_bytes: std::vec::Vec<u8> = symbol.to_bytes().iter().collect();
+        let name_parts: std::vec::Vec<&[u8]> = name_bytes.split(|byte| *byte == b'-').collect();
+        let symbol_parts: std::vec::Vec<&[u8]> = symbol_bytes.split(|byte| *byte == b'-').collect();
+        let expected_token_order = |first: &[u8], second: &[u8]| {
+            (first == b"ABCDE" && second == b"USDC") || (first == b"USDC" && second == b"ABCDE")
+        };
+        let expected_symbol_order = |first: &[u8], second: &[u8]| {
+            (first == b"ABCDEFG" && second == b"USDC") || (first == b"USDC" && second == b"ABCDEFG")
+        };
+
+        assert_eq!(name_parts.len(), 4);
+        assert_eq!(name_parts[0], b"LP");
+        assert!(expected_token_order(name_parts[1], name_parts[2]));
+        assert_eq!(name_parts[3].len(), 16);
+        assert_eq!(symbol_parts.len(), 3);
+        assert!(expected_symbol_order(symbol_parts[0], symbol_parts[1]));
+        assert_eq!(symbol_parts[2].len(), 16);
+        assert!(name.len() <= 32);
+        assert!(symbol.len() <= 32);
+        assert!(name_bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-'));
+        assert!(symbol_bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-'));
+    }
+
+    #[test]
+    fn test_derive_lp_metadata_uses_long_hash_when_token_symbol_is_unavailable() {
+        let env = Env::default();
+        let token_a = register_token(&env, "XLM");
+        let token_b = Address::generate(&env);
+
+        let (name, symbol) = derive_lp_metadata(&env, &token_a, &token_b);
+        assert_eq!(name.len(), 32);
+        let symbol_bytes = symbol.to_bytes();
+
+        assert_eq!(symbol.len(), 32);
+        assert!(symbol_bytes
+            .iter()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_lowercase()));
+    }
+
+    #[test]
+    fn test_first_four_hash_bytes_do_not_determine_lp_symbol() {
+        let env = Env::default();
+        let token_0 = Address::from_string(&String::from_str(
+            &env,
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+        ));
+        let token_1 = Address::from_string(&String::from_str(
+            &env,
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABX52DC5",
+        ));
+        let token_2 = Address::from_string(&String::from_str(
+            &env,
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACIFFFB6",
+        ));
+        let hash_1 = pair_hash(&env, &token_0, &token_1);
+        let hash_2 = pair_hash(&env, &token_0, &token_2);
+
+        assert_eq!(&hash_1[..4], &hash_2[..4]);
+        assert_ne!(hash_1, hash_2);
+
+        let (_, symbol_1) = derive_lp_metadata(&env, &token_0, &token_1);
+        let (_, symbol_2) = derive_lp_metadata(&env, &token_0, &token_2);
+        assert_ne!(symbol_1, symbol_2);
+    }
+
+    fn pair_hash(env: &Env, left: &Address, right: &Address) -> [u8; 32] {
+        let (t0, t1) = if left < right { (left, right) } else { (right, left) };
+        let mut data = Bytes::new(env);
+        data.append(&t0.clone().to_xdr(env));
+        data.append(&t1.clone().to_xdr(env));
+        let hash: soroban_sdk::BytesN<32> = env.crypto().sha256(&data).into();
+        hash.to_array()
     }
 }
 
