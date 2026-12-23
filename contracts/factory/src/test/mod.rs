@@ -7,6 +7,7 @@ use soroban_sdk::Env;
 mod factory_tests {
     use super::*;
     use crate::errors::FactoryError;
+    use crate::upgrade;
     use crate::{Factory, FactoryClient, PairClient};
     use coralswap_shared::auth_args;
     use coralswap_shared::test_support as auth;
@@ -28,6 +29,12 @@ mod factory_tests {
             out.push_back((factory.clone(), topics, data));
         }
         assert_eq!(env.events().all(), out);
+    }
+
+    fn advance_ledger(env: &Env, delta: u32) {
+        env.ledger().with_mut(|info| {
+            info.sequence_number += delta;
+        });
     }
 
     fn load_wasm(file_name: &str) -> std::vec::Vec<u8> {
@@ -254,12 +261,32 @@ mod factory_tests {
 
     #[test]
     fn test_propose_upgrade_stores_proposal() {
-        let (env, client, _, _, _, _, signers) = setup_env();
+        let (env, client, _, _, factory, _, signers) = setup_env();
         let new_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
         // Strict-majority quorum (issue #362): present 2 of the 3 registered
         // signers; unregistered addresses are rejected with Unauthorized.
         let quorum = Vec::from_array(&env, [signers.get(0).unwrap(), signers.get(1).unwrap()]);
+        let proposed_at = env.ledger().sequence();
+        let eta = proposed_at + upgrade::UPGRADE_DELAY_LEDGERS;
         client.propose_upgrade(&quorum, &new_hash);
+
+        assert_emitted(
+            &env,
+            &factory,
+            std::vec![(
+                symbol_short!("prop_upg").into_val(&env),
+                (new_hash.clone(), proposed_at, eta).into_val(&env),
+            )],
+        );
+        assert_eq!(
+            client.get_pending_upgrade(),
+            Some((
+                new_hash.clone(),
+                proposed_at,
+                eta,
+                eta + upgrade::UPGRADE_GRACE_LEDGERS
+            ))
+        );
     }
 
     #[test]
@@ -278,17 +305,111 @@ mod factory_tests {
         let new_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
         let quorum = Vec::from_array(&env, [signers.get(0).unwrap(), signers.get(1).unwrap()]);
         client.propose_upgrade(&quorum, &new_hash);
-        let result = client.try_execute_upgrade();
-        assert!(result.is_err());
+        assert_eq!(
+            client.try_execute_upgrade(),
+            Err(Ok(FactoryError::UpgradeTimelockNotExpired))
+        );
+    }
+
+    #[test]
+    fn test_execute_upgrade_succeeds_inside_execution_window_and_emits_hash() {
+        let (env, client, _, _, factory, _, signers) = setup_env();
+        let factory_wasm = load_wasm("coralswap_factory.wasm");
+        let new_hash = env
+            .deployer()
+            .upload_contract_wasm(Bytes::from_slice(&env, &factory_wasm));
+        let quorum = Vec::from_array(&env, [signers.get(0).unwrap(), signers.get(1).unwrap()]);
+        let proposed_at = env.ledger().sequence();
+        let eta = proposed_at + upgrade::UPGRADE_DELAY_LEDGERS;
+        client.propose_upgrade(&quorum, &new_hash);
+
+        advance_ledger(&env, upgrade::UPGRADE_DELAY_LEDGERS + 1);
+        client.execute_upgrade();
+
+        assert_emitted(
+            &env,
+            &factory,
+            std::vec![(
+                symbol_short!("upgraded").into_val(&env),
+                (new_hash, coralswap_shared::PROTOCOL_VERSION + 1).into_val(&env),
+            )],
+        );
+        assert_eq!(client.get_pending_upgrade(), None);
+        assert_eq!(client.protocol_version(), coralswap_shared::PROTOCOL_VERSION + 1);
+        assert!(env.ledger().sequence() > eta);
+    }
+
+    #[test]
+    fn test_expired_upgrade_fails_execution_and_can_be_cleared_permissionlessly() {
+        let (env, client, _, _, factory, _, signers) = setup_env();
+        let new_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
+        let quorum = Vec::from_array(&env, [signers.get(0).unwrap(), signers.get(1).unwrap()]);
+        let proposed_at = env.ledger().sequence();
+        let expires_at =
+            proposed_at + upgrade::UPGRADE_DELAY_LEDGERS + upgrade::UPGRADE_GRACE_LEDGERS;
+        client.propose_upgrade(&quorum, &new_hash);
+
+        advance_ledger(&env, expires_at - proposed_at);
+        assert_eq!(
+            client.try_expire_upgrade(),
+            Err(Ok(FactoryError::UpgradeNotExpired))
+        );
+        advance_ledger(&env, 1);
+        assert_eq!(
+            client.try_execute_upgrade(),
+            Err(Ok(FactoryError::UpgradeExpired))
+        );
+        assert!(client.get_pending_upgrade().is_some());
+
+        client.expire_upgrade();
+        assert_emitted(
+            &env,
+            &factory,
+            std::vec![(
+                symbol_short!("upg_exp").into_val(&env),
+                (new_hash, expires_at).into_val(&env),
+            )],
+        );
+        assert_eq!(client.get_pending_upgrade(), None);
+    }
+
+    #[test]
+    fn test_new_upgrade_can_be_proposed_after_expired_proposal_is_cleared() {
+        let (env, client, _, _, _, _, signers) = setup_env();
+        let old_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
+        let new_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
+        let quorum = Vec::from_array(&env, [signers.get(0).unwrap(), signers.get(1).unwrap()]);
+        client.propose_upgrade(&quorum, &old_hash);
+
+        advance_ledger(
+            &env,
+            upgrade::UPGRADE_DELAY_LEDGERS + upgrade::UPGRADE_GRACE_LEDGERS + 1,
+        );
+        client.expire_upgrade();
+        client.propose_upgrade(&quorum, &new_hash);
+
+        assert_eq!(
+            client.get_pending_upgrade().unwrap().0,
+            new_hash,
+            "a stale proposal must not require multisig cancellation before replacement"
+        );
     }
 
     #[test]
     fn test_cancel_upgrade_clears_proposal() {
-        let (env, client, _, _, _, _, signers) = setup_env();
+        let (env, client, _, _, factory, _, signers) = setup_env();
         let new_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
         let quorum = Vec::from_array(&env, [signers.get(0).unwrap(), signers.get(1).unwrap()]);
         client.propose_upgrade(&quorum, &new_hash);
         client.cancel_upgrade(&quorum);
+        assert_emitted(
+            &env,
+            &factory,
+            std::vec![(
+                symbol_short!("upg_canc").into_val(&env),
+                new_hash.into_val(&env),
+            )],
+        );
         let result = client.try_execute_upgrade();
         assert!(result.is_err());
     }

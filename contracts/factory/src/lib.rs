@@ -831,9 +831,25 @@ impl Factory {
         Ok(())
     }
 
-    /// Executes a pending upgrade after the 72-hour timelock has elapsed.
+    /// Returns `(new_wasm_hash, proposed_at_ledger, eta, expires_at)` for the
+    /// current upgrade proposal, or `None` when no proposal is pending.
+    pub fn get_pending_upgrade(env: Env) -> Option<(BytesN<32>, u32, u32, u32)> {
+        upgrade::get_pending_upgrade(&env)
+    }
+
+    /// Executes a pending upgrade after the 72-hour timelock, and no later
+    /// than seven days after the execution window opens.
     pub fn execute_upgrade(env: Env) -> Result<(), FactoryError> {
         upgrade::execute_upgrade(&env)?;
+        storage::extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    /// Permissionlessly clears an expired upgrade proposal. Failed contract
+    /// calls are rolled back by Soroban, so this is a separate transaction
+    /// from `execute_upgrade`'s `UpgradeExpired` error.
+    pub fn expire_upgrade(env: Env) -> Result<(), FactoryError> {
+        upgrade::expire_upgrade(&env)?;
         storage::extend_instance_ttl(&env);
         Ok(())
     }
