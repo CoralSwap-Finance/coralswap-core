@@ -47,19 +47,24 @@ clean:
 	cargo clean
 
 # Deploy all contracts to Soroban testnet.
-# Requires SOROBAN_RPC_URL and SOROBAN_NETWORK_PASSPHRASE to be set, and
-# soroban-cli to be installed.
-deploy-testnet: build-optimized
-	@echo "Deploying contracts to testnet..."
-	soroban contract deploy \
-		--wasm target/wasm32v1-none/release/coralswap_factory.wasm \
-		--network testnet
-	soroban contract deploy \
-		--wasm target/wasm32v1-none/release/coralswap_pair.wasm \
-		--network testnet
-	soroban contract deploy \
-		--wasm target/wasm32v1-none/release/coralswap_lp_token.wasm \
-		--network testnet
-	soroban contract deploy \
-		--wasm target/wasm32v1-none/release/coralswap_router.wasm \
-		--network testnet
+# Requires the deployer identity to be configured with stellar keys.
+# Usage: make deploy NETWORK=testnet IDENTITY=deployer
+# For mainnet: make deploy NETWORK=mainnet IDENTITY=deployer
+deploy:
+	@if [ -z "$(IDENTITY)" ]; then \
+		echo "Error: IDENTITY is required. Usage: make deploy NETWORK=testnet IDENTITY=deployer"; \
+		exit 1; \
+	fi
+	@if [ "$(NETWORK)" = "mainnet" ]; then \
+		echo "Error: Deploying to mainnet requires --confirm-mainnet flag"; \
+		echo "Usage: ./scripts/deploy.sh --network mainnet --identity <identity> --confirm-mainnet"; \
+		exit 1; \
+	fi
+	./scripts/deploy.sh --network $(NETWORK) --identity $(IDENTITY)
+
+deploy-mainnet:
+	@if [ -z "$(IDENTITY)" ]; then \
+		echo "Error: IDENTITY is required. Usage: make deploy-mainnet IDENTITY=deployer"; \
+		exit 1; \
+	fi
+	./scripts/deploy.sh --network mainnet --identity $(IDENTITY) --confirm-mainnet

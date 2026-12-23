@@ -232,6 +232,39 @@ pub fn get_path_amounts_out(
     Ok(amounts)
 }
 
+/// Computes input amounts required for every hop along a multi-hop path
+/// to achieve a given exact output amount. Returns a Vec of length
+/// path.len()-1 where amounts[i] is the input required for swapping
+/// path[i] → path[i+1]. The first element (index 0) is the total input needed.
+pub fn get_path_amounts_in(
+    env: &Env,
+    factory: &Address,
+    path: &Vec<Address>,
+    amount_out: i128,
+) -> Result<Vec<i128>, RouterError> {
+    if path.len() < 2 {
+        return Err(RouterError::InvalidPath);
+    }
+    let hops = path.len() - 1;
+    let mut amounts = Vec::new(env);
+    let mut current = amount_out;
+
+    // Walk backwards from final hop to first hop
+    for i in (0..hops).rev() {
+        let pair =
+            get_pair_address(env, factory, &path.get(i).unwrap(), &path.get(i + 1).unwrap())?;
+        let (reserve_in, reserve_out, fee_bps) = get_pair_reserves_and_fee(
+            env,
+            &pair,
+            &path.get(i).unwrap(),
+            &path.get(i + 1).unwrap(),
+        )?;
+        current = get_amount_in(env, current, reserve_in, reserve_out, fee_bps)?;
+        amounts.insert(0, current);
+    }
+    Ok(amounts)
+}
+
 /// Computes minimum required output for each hop to achieve a global minimum output.
 /// Works backwards from the final minimum using the inverse swap formula.
 /// Returns a Vec of length path.len()-1 where min_amounts[i] is the minimum output

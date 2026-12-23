@@ -7,46 +7,72 @@ Automated deployment script for the CoralSwap protocol on Stellar networks.
 ### Prerequisites
 
 - Stellar CLI installed (`stellar` command available)
-- Source account with sufficient XLM for deployment
-- Network configured (testnet/futurenet/mainnet)
+- Identity configured via `stellar keys generate` or `stellar keys add`
+- Network configured in `soroban-deploy.toml` (testnet/mainnet)
 
 ### Usage
 
 ```bash
 # Deploy to testnet
-SOURCE_ACCOUNT="YOUR_SECRET_KEY" NETWORK="testnet" ./scripts/deploy.sh
+./scripts/deploy.sh --network testnet --identity deployer
 
-# Deploy to futurenet
-SOURCE_ACCOUNT="YOUR_SECRET_KEY" NETWORK="futurenet" ./scripts/deploy.sh
+# Deploy to mainnet (requires explicit confirmation)
+./scripts/deploy.sh --network mainnet --identity deployer --confirm-mainnet
 ```
 
-### Environment Variables
+### Features
 
-- `SOURCE_ACCOUNT` (required): Secret key of the deploying account
-- `NETWORK` (optional): Target network (default: testnet)
+- **Passphrase verification**: Validates RPC network passphrase matches config before deploying
+- **WASM hash verification**: Compares on-chain installed hash with local SHA256
+- **Factory/Router initialization**: Deploys and initializes both contracts atomically
+- **State verification**: Reads back and verifies deployed contract state
+- **Idempotent**: Safe to re-run; checks for existing deployments
+- **Writes deployments.json**: Records contract addresses, WASM hashes, commit SHA, toolchain, and timestamp
+
+### Environment Variables / Arguments
+
+| Argument | Description |
+|---|---|
+| `--network` | Target network (testnet, mainnet) - reads config from `soroban-deploy.toml` |
+| `--identity` | Stellar keys identity to use for signing (not raw secret key) |
+| `--confirm-mainnet` | Required flag to deploy to mainnet (safety measure) |
+| `--deployments-file` | Output file for deployment records (default: deployments.json) |
 
 ### Output
 
-The script generates a `deployments.json` file containing all deployed contract addresses:
+The script generates a `deployments.json` file containing all deployed contract addresses and metadata:
 
 ```json
 {
   "testnet": {
     "factory": {
       "address": "C...",
-      "deployedAt": "2026-06-26T00:00:00Z"
+      "wasmHash": "sha256...",
+      "deployedAt": "2024-01-01T00:00:00Z"
     },
     "router": {
       "address": "C...",
-      "deployedAt": "2026-06-26T00:00:00Z"
+      "wasmHash": "sha256...",
+      "deployedAt": "2024-01-01T00:00:00Z"
+    },
+    "metadata": {
+      "commit": "abc123...",
+      "toolchain": "1.XX.0",
+      "network": "testnet"
     }
   }
 }
 ```
 
-### Idempotency
+### Security Notes
 
-The script checks for existing deployments in `deployments.json` and skips already-deployed contracts, making it safe to re-run.
+- Uses Stellar keys identity instead of raw secret keys
+- Requires explicit `--confirm-mainnet` flag to prevent accidental mainnet deployments
+- Verifies network passphrase to prevent cross-network deployment mistakes
+
+### Troubleshooting
+
+If deployment fails midway, re-running the script is safe - it will detect existing deployments and verify their state.
 
 ## assert-wasm-hashes.sh
 

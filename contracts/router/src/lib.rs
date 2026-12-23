@@ -18,8 +18,8 @@ use errors::RouterError;
 use events::RouterEvents;
 use helpers::{
     compute_optimal_amounts, get_amount_in, get_amount_out, get_pair_address,
-    get_pair_reserves_and_fee, get_path_amounts_out, get_path_minimums, get_path_price_impact_bps,
-    sort_tokens, FactoryClient, PairClient,
+    get_pair_reserves_and_fee, get_path_amounts_in, get_path_amounts_out, get_path_minimums,
+    get_path_price_impact_bps, sort_tokens, FactoryClient, PairClient,
 };
 use soroban_sdk::{
     contract, contractimpl, token::TokenClient, xdr::ToXdr, Address, Bytes, BytesN, Env, Vec,
@@ -254,6 +254,100 @@ impl Router {
             return Err(RouterError::PairNotFound);
         }
         Ok((best_path, best_out))
+    }
+
+    /// Computes output amounts for each hop along a path for an exact input swap.
+    ///
+    /// Returns a vector of per-hop output amounts where `amounts[i]` is the output
+    /// from swapping `path[i]` → `path[i+1]`. The final amount is the output of
+    /// the last hop.
+    ///
+    /// This view uses the same helper functions as swap execution, ensuring quotes
+    /// match actual execution (issue #486). It is read-only and writes no storage.
+    ///
+    /// # Arguments
+    /// * `amount_in` - Exact input amount
+    /// * `path` - Swap path (min 2 elements, max 4 elements for 1-3 hops)
+    ///
+    /// # Errors
+    /// Returns the same errors as the corresponding swap would for:
+    /// - Zero or negative amounts (`ZeroAmount`)
+    /// - Missing pairs (`PairNotFound`)
+    /// - Insufficient liquidity (`InsufficientLiquidity`)
+    /// - Invalid path length (`InvalidPath`)
+    /// - Identical tokens (`IdenticalTokens`)
+    /// - Dust amounts below minimum (`DustAmount`)
+    pub fn get_amounts_out(
+        env: Env,
+        amount_in: i128,
+        path: Vec<Address>,
+    ) -> Result<Vec<i128>, RouterError> {
+        if amount_in <= 0 {
+            return Err(RouterError::ZeroAmount);
+        }
+        let hops = path.len().saturating_sub(1);
+        if hops == 0 || hops > 3 {
+            return Err(RouterError::InvalidPath);
+        }
+
+        // Check for identical tokens in path
+        for i in 0..path.len() {
+            for j in (i + 1)..path.len() {
+                if path.get(i).unwrap() == path.get(j).unwrap() {
+                    return Err(RouterError::IdenticalTokens);
+                }
+            }
+        }
+
+        let factory = get_factory(&env).ok_or(RouterError::PairNotFound)?;
+        get_path_amounts_out(&env, &factory, &path, amount_in)
+    }
+
+    /// Computes input amounts required for each hop along a path to get a exact output.
+    ///
+    /// Returns a vector of per-hop input amounts where `amounts[i]` is the input
+    /// required for swapping `path[i]` → `path[i+1]`. The first amount (index 0)
+    /// is the total input needed from the user.
+    ///
+    /// This view uses the same helper functions as swap execution, ensuring quotes
+    /// match actual execution (issue #486). It is read-only and writes no storage.
+    ///
+    /// # Arguments
+    /// * `amount_out` - Exact desired output amount
+    /// * `path` - Swap path (min 2 elements, max 4 elements for 1-3 hops)
+    ///
+    /// # Errors
+    /// Returns the same errors as the corresponding swap would for:
+    /// - Zero or negative amounts (`ZeroAmount`)
+    /// - Missing pairs (`PairNotFound`)
+    /// - Insufficient liquidity (`InsufficientLiquidity`)
+    /// - Invalid path length (`InvalidPath`)
+    /// - Identical tokens (`IdenticalTokens`)
+    /// - Dust amounts below minimum (`DustAmount`)
+    pub fn get_amounts_in(
+        env: Env,
+        amount_out: i128,
+        path: Vec<Address>,
+    ) -> Result<Vec<i128>, RouterError> {
+        if amount_out <= 0 {
+            return Err(RouterError::ZeroAmount);
+        }
+        let hops = path.len().saturating_sub(1);
+        if hops == 0 || hops > 3 {
+            return Err(RouterError::InvalidPath);
+        }
+
+        // Check for identical tokens in path
+        for i in 0..path.len() {
+            for j in (i + 1)..path.len() {
+                if path.get(i).unwrap() == path.get(j).unwrap() {
+                    return Err(RouterError::IdenticalTokens);
+                }
+            }
+        }
+
+        let factory = get_factory(&env).ok_or(RouterError::PairNotFound)?;
+        get_path_amounts_in(&env, &factory, &path, amount_out)
     }
 
     /// Swaps an exact amount of input tokens for a minimum amount of output
