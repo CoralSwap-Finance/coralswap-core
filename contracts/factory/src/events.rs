@@ -55,6 +55,21 @@ impl FactoryEvents {
         env.events().publish(topics, (pair.clone(), pair_index));
     }
 
+    /// Emitted when `set_pair_wasm_hash` rotates the hash used for new pairs.
+    ///
+    /// Topic: `("wasm_hash",)`
+    /// Data: `(old_hash: BytesN<32>, new_hash: BytesN<32>)`
+    pub fn pair_wasm_hash_updated(
+        env: &Env,
+        old_hash: &soroban_sdk::BytesN<32>,
+        new_hash: &soroban_sdk::BytesN<32>,
+    ) {
+        env.events().publish(
+            (soroban_sdk::symbol_short!("wasm_hash"),),
+            (old_hash.clone(), new_hash.clone()),
+        );
+    }
+
     pub fn paused(env: &Env) {
         env.events().publish((soroban_sdk::symbol_short!("paused"),), ());
     }
@@ -188,6 +203,7 @@ const _: () = assert!(is_convention_symbol("pair_fee"));
 const _: () = assert!(is_convention_symbol("protocol_fee_collected"));
 const _: () = assert!(is_convention_symbol("prop_qued"));
 const _: () = assert!(is_convention_symbol("prop_exec"));
+const _: () = assert!(is_convention_symbol("wasm_hash"));
 // `#[contractevent]` derives the topic symbol from the struct name (snake
 // cased) rather than from a literal, so it cannot be caught by the emitters'
 // literals above — mirror the derived names here instead.

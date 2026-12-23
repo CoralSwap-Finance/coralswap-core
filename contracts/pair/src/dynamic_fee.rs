@@ -1,8 +1,3 @@
-use crate::errors::PairError;
-use crate::fee_decay::apply_time_decay;
-use crate::storage::FeeState;
-use soroban_sdk::Env;
-
 //! # Dynamic fee ramp / cooldown semantics
 //!
 //! The pair charges a volatility-scaled fee in basis points:
@@ -24,7 +19,7 @@ use soroban_sdk::Env;
 //! When the pool is idle (no trades), [`decay_stale_ema`] applies exponential
 //! decay: each `decay_threshold_blocks` of quiet ledgers divides
 //! `vol_accumulator` by `cooldown_divisor`. Repeated quiet periods compound,
-//! driving the accumulator — and hence the fee — back toward
+//! driving the accumulator â€” and hence the fee â€” back toward
 //! `baseline_fee_bps`.
 //!
 //! ## Boundaries
@@ -32,7 +27,12 @@ use soroban_sdk::Env;
 //! can never fall below `min_fee_bps` or exceed `max_fee_bps`. Zero volatility
 //! yields `baseline_fee_bps` (clamped to bounds).
 
-/// Fixed-point scale factor (1e14) — must match `math::SCALE`.
+use crate::errors::PairError;
+use crate::fee_decay::apply_time_decay;
+use crate::storage::FeeState;
+use soroban_sdk::Env;
+
+/// Fixed-point scale factor (1e14) â€” must match `math::SCALE`.
 const SCALE: i128 = 100_000_000_000_000;
 
 /// Default EMA staleness decay threshold in ledgers.
@@ -52,7 +52,7 @@ pub const DEFAULT_STALE_LEDGER_THRESHOLD: u32 = 100;
 /// # Math (all fixed-point with SCALE = 1e14)
 ///
 /// ```text
-/// weight      = trade_size * SCALE / total_reserve   (∈ [0, SCALE])
+/// weight      = trade_size * SCALE / total_reserve   (âˆˆ [0, SCALE])
 /// observation = price_delta_abs * weight / SCALE
 /// new_accum   = (alpha * observation + (SCALE - alpha) * old_accum) / SCALE
 /// ```
@@ -203,7 +203,7 @@ mod tests {
         let mut state_small = default_fee_state(alpha);
         update_volatility(&env, &mut state_small, price_delta, 1_000, total_reserve).unwrap();
 
-        // Large trade (100× bigger)
+        // Large trade (100Ã— bigger)
         let mut state_large = default_fee_state(alpha);
         update_volatility(&env, &mut state_large, price_delta, 100_000, total_reserve).unwrap();
 
@@ -226,8 +226,8 @@ mod tests {
         let price_delta = 1_000;
         let mut state = default_fee_state(alpha);
 
-        // Run 200 identical observations — accumulator must converge.
-        // With alpha=10%, convergence needs ~ln(0.01)/ln(0.9) ≈ 44 steps for 99%,
+        // Run 200 identical observations â€” accumulator must converge.
+        // With alpha=10%, convergence needs ~ln(0.01)/ln(0.9) â‰ˆ 44 steps for 99%,
         // but integer rounding slows it, so we use 200 to be safe.
         let mut prev = 0i128;
         for _ in 0..200 {
@@ -370,7 +370,7 @@ mod tests {
     #[test]
     fn vol_accumulator_capped_at_max_fee_level() {
         let env = Env::default();
-        let alpha = SCALE; // 100% — instant replacement
+        let alpha = SCALE; // 100% â€” instant replacement
         let mut state = default_fee_state(alpha);
 
         // Repeatedly feed huge price deltas to try to blow up the accumulator.
@@ -416,7 +416,7 @@ mod tests {
 
         update_volatility(&env, &mut state, 1_000, 100_000, 1_000_000).unwrap();
 
-        // With alpha=0 the new observation has zero weight — accumulator unchanged.
+        // With alpha=0 the new observation has zero weight â€” accumulator unchanged.
         assert_eq!(state.vol_accumulator, 500);
     }
 
@@ -443,23 +443,15 @@ mod tests {
         state.vol_accumulator = 0;
         state.baseline_fee_bps = 1; // below min_fee_bps (5)
         let fee = compute_fee_bps(&state);
-        assert_eq!(
-            fee,
-            state.min_fee_bps,
-            "fee below min must clamp up to min"
-        );
+        assert_eq!(fee, state.min_fee_bps, "fee below min must clamp up to min");
     }
 
     #[test]
     fn compute_fee_bps_clamped_to_max_when_above() {
         let mut state = default_fee_state(SCALE / 10);
-        state.vol_accumulator = i128::MAX; // huge → far above max_fee_bps
+        state.vol_accumulator = i128::MAX; // huge â†’ far above max_fee_bps
         let fee = compute_fee_bps(&state);
-        assert_eq!(
-            fee,
-            state.max_fee_bps,
-            "fee above max must clamp down to max"
-        );
+        assert_eq!(fee, state.max_fee_bps, "fee above max must clamp down to max");
     }
 
     // ------ Scenario: ramp then decay (issue #319) -----
@@ -476,8 +468,7 @@ mod tests {
 
         // Sustained volume ramps the fee to max (timestamp stays 0).
         for _ in 0..50 {
-            update_volatility(&env, &mut state, 10_000, 1_000_000, 1_000_000)
-                .unwrap();
+            update_volatility(&env, &mut state, 10_000, 1_000_000, 1_000_000).unwrap();
         }
         assert_eq!(
             compute_fee_bps(&state),

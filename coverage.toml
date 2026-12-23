@@ -56,6 +56,9 @@ reason = "Trait-only crate: `FlashReceiver` declares `on_flash_loan` without a b
 [no_floor.coralswap-integration-tests]
 reason = "Test harness crate. cargo-llvm-cov excludes top-level `tests/` sources from the report by design, so there is no production code to measure here; its assertions exercise the floored contract crates instead."
 
+[no_floor.coralswap-mock-pair-v2]
+reason = "Test-only fixture contract used by the factory upgrade-ordering tests; it is never deployed in production and its behaviour is exercised entirely through the factory test that loads its WASM."
+
 [no_floor.coralswap-fuzz]
 reason = "Test harness crate (proptest suite behind the `fuzz` feature). Its sources live in a top-level `tests/` directory that cargo-llvm-cov excludes from coverage; the pair math it fuzzes is measured under coralswap-pair."
 

@@ -799,6 +799,28 @@ impl Factory {
             .ok_or(FactoryError::NotInitialized)
     }
 
+    /// Rotates the WASM hash used for pairs created from now on.
+    ///
+    /// Requires the multisig quorum. Pairs already deployed keep running the
+    /// WASM they were created with — this only affects future `create_pair`
+    /// calls, so old and new pairs can safely coexist.
+    pub fn set_pair_wasm_hash(
+        env: Env,
+        signers: Vec<Address>,
+        new_pair_wasm_hash: BytesN<32>,
+    ) -> Result<(), FactoryError> {
+        let mut factory_storage =
+            storage::get_factory_storage(&env).ok_or(FactoryError::NotInitialized)?;
+        governance::verify_multisig(&env, &factory_storage.signers, &signers)?;
+
+        let old_hash = factory_storage.pair_wasm_hash.clone();
+        factory_storage.pair_wasm_hash = new_pair_wasm_hash.clone();
+        storage::set_factory_storage(&env, &factory_storage);
+
+        events::FactoryEvents::pair_wasm_hash_updated(&env, &old_hash, &new_pair_wasm_hash);
+        Ok(())
+    }
+
     /// Returns the WASM hash new concentrated-pair contracts are deployed from.
     pub fn get_concentrated_pair_wasm_hash(env: Env) -> Result<BytesN<32>, FactoryError> {
         storage::get_factory_storage(&env)
