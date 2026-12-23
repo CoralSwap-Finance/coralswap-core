@@ -335,27 +335,42 @@ mod swap_math_tests {
     fn test_sqrt_known_values() {
         let _env = Env::default();
 
-        assert_eq!(sqrt(0), 0);
-        assert_eq!(sqrt(1), 1);
-        assert_eq!(sqrt(4), 2);
-        assert_eq!(sqrt(9), 3);
-        assert_eq!(sqrt(100), 10);
-        assert_eq!(sqrt(1_000_000), 1_000);
-        assert_eq!(sqrt(10_000_000_000_000_000), 100_000_000); // sqrt(1e16) = 1e8
+        assert_eq!(sqrt(0), Ok(0));
+        assert_eq!(sqrt(1), Ok(1));
+        assert_eq!(sqrt(4), Ok(2));
+        assert_eq!(sqrt(9), Ok(3));
+        assert_eq!(sqrt(16), Ok(4));
+        assert_eq!(sqrt(100), Ok(10));
+        assert_eq!(sqrt(1_000_000), Ok(1_000));
+        assert_eq!(sqrt(10_000_000_000_000_000), Ok(100_000_000)); // sqrt(1e16) = 1e8
 
         // Non-perfect square: floor of the true square root
-        assert_eq!(sqrt(2), 1);
-        assert_eq!(sqrt(8), 2);
-        assert_eq!(sqrt(10), 3);
+        assert_eq!(sqrt(2), Ok(1));
+        assert_eq!(sqrt(3), Ok(1));
+        assert_eq!(sqrt(8), Ok(2));
+        assert_eq!(sqrt(10), Ok(3));
+        assert_eq!(sqrt(15), Ok(3));
+        assert_eq!(sqrt(17), Ok(4));
     }
 
-    // ---- 16. sqrt: negative input returns zero ----
+    // ---- 16. sqrt: negative input is an error, not a panic (issue #305) ----
     #[test]
-    #[should_panic(expected = "sqrt received negative input")]
-    fn test_sqrt_negative_input_panics() {
+    fn test_sqrt_negative_input_returns_err() {
         let _env = Env::default();
 
-        let _ = sqrt(-1);
+        assert_eq!(sqrt(-1), Err(PairError::InvalidInput));
+        assert_eq!(sqrt(-100), Err(PairError::InvalidInput));
+        assert_eq!(sqrt(i128::MIN), Err(PairError::InvalidInput));
+    }
+
+    // ---- 16b. sqrt: i128::MAX does not overflow the Newton iteration ----
+    #[test]
+    fn test_sqrt_i128_max() {
+        let _env = Env::default();
+
+        // floor(sqrt(2^127 - 1)); the old i128 iteration overflowed on
+        // `(x + 1) / 2` for this input.
+        assert_eq!(sqrt(i128::MAX), Ok(13_043_817_825_332_782_212));
     }
 
     // ---- 17. Symmetry: swapping direction gives equivalent results ----
