@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use crate::dynamic_fee::DEFAULT_STALE_LEDGER_THRESHOLD;
+use crate::dynamic_fee::{DEFAULT_RAMP_UP_MULTIPLIER, DEFAULT_STALE_LEDGER_THRESHOLD};
 use crate::storage::{FeeState, PairStorage};
 use crate::{Pair, PairClient};
 use soroban_sdk::{testutils::Address as _, testutils::Ledger, Address, Env};
@@ -142,7 +142,7 @@ fn test_get_current_fee_bps_with_state() {
         baseline_fee_bps: 30,
         min_fee_bps: 5,
         max_fee_bps: 100,
-        ramp_up_multiplier: 2,
+        ramp_up_multiplier: DEFAULT_RAMP_UP_MULTIPLIER,
         cooldown_divisor: 2,
         last_fee_update: 0,
         decay_threshold_blocks: 100,

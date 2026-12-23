@@ -51,6 +51,112 @@ pub fn mul_div(a: i128, b: i128, denominator: i128) -> Option<i128> {
     Some(-magnitude)
 }
 
+/// Computes the symmetric relative price move between two reserve states.
+///
+/// The returned value is fixed-point with [`SCALE`]. The denominator uses the
+/// lower of the two prices so swapping token order (which inverts both prices)
+/// produces the same observation.
+pub fn relative_price_move(
+    reserve_a_before: i128,
+    reserve_b_before: i128,
+    reserve_a_after: i128,
+    reserve_b_after: i128,
+) -> Result<i128, PairError> {
+    if reserve_a_before <= 0
+        || reserve_b_before <= 0
+        || reserve_a_after <= 0
+        || reserve_b_after <= 0
+    {
+        return Err(PairError::InvalidInput);
+    }
+
+    let price_after_numerator = U256::from(reserve_b_after as u128)
+        .checked_mul(U256::from(reserve_a_before as u128))
+        .ok_or(PairError::Overflow)?;
+    let price_before_numerator = U256::from(reserve_b_before as u128)
+        .checked_mul(U256::from(reserve_a_after as u128))
+        .ok_or(PairError::Overflow)?;
+
+    let difference = if price_after_numerator >= price_before_numerator {
+        price_after_numerator - price_before_numerator
+    } else {
+        price_before_numerator - price_after_numerator
+    };
+    let denominator = price_after_numerator.min(price_before_numerator);
+    let whole = difference / denominator;
+    let remainder = difference % denominator;
+    let scale = U256::from(SCALE as u128);
+    let max_i128 = U256::from(i128::MAX as u128);
+
+    if whole > max_i128 / scale {
+        return Err(PairError::Overflow);
+    }
+
+    let whole_scaled = whole.checked_mul(scale).ok_or(PairError::Overflow)?;
+    let fraction_scaled = mul_div_fraction(remainder, SCALE as u64, denominator)
+        .ok_or(PairError::Overflow)?;
+    let result = whole_scaled.checked_add(fraction_scaled).ok_or(PairError::Overflow)?;
+    if result > max_i128 {
+        return Err(PairError::Overflow);
+    }
+
+    i128::try_from(result.as_u128()).map_err(|_| PairError::Overflow)
+}
+
+/// Chooses the input side with the largest amount-in/reserve-in fraction.
+///
+/// This handles swaps that receive both tokens without ever adding amounts
+/// expressed in different token units.
+pub fn max_input_fraction(
+    amount_a_in: i128,
+    reserve_a: i128,
+    amount_b_in: i128,
+    reserve_b: i128,
+) -> Result<(i128, i128), PairError> {
+    if amount_a_in < 0 || amount_b_in < 0 || reserve_a <= 0 || reserve_b <= 0 {
+        return Err(PairError::InvalidInput);
+    }
+
+    match (amount_a_in > 0, amount_b_in > 0) {
+        (true, false) => Ok((amount_a_in, reserve_a)),
+        (false, true) => Ok((amount_b_in, reserve_b)),
+        (true, true) => {
+            let a_fraction = U256::from(amount_a_in as u128)
+                .checked_mul(U256::from(reserve_b as u128))
+                .ok_or(PairError::Overflow)?;
+            let b_fraction = U256::from(amount_b_in as u128)
+                .checked_mul(U256::from(reserve_a as u128))
+                .ok_or(PairError::Overflow)?;
+            if a_fraction >= b_fraction {
+                Ok((amount_a_in, reserve_a))
+            } else {
+                Ok((amount_b_in, reserve_b))
+            }
+        }
+        (false, false) => Err(PairError::InvalidInput),
+    }
+}
+
+fn mul_div_fraction(numerator: U256, multiplier: u64, denominator: U256) -> Option<U256> {
+    let mut quotient = U256::ZERO;
+    let mut remainder = U256::ZERO;
+
+    // SCALE fits 47 bits; binary long division avoids overflowing numerator * multiplier.
+    for bit in (0u32..47).rev() {
+        quotient = quotient.checked_mul(U256::new(2))?;
+        remainder = remainder.checked_mul(U256::new(2))?;
+        if multiplier & (1u64 << bit) != 0 {
+            remainder = remainder.checked_add(numerator)?;
+        }
+        while remainder >= denominator {
+            remainder = remainder.checked_sub(denominator)?;
+            quotient = quotient.checked_add(U256::ONE)?;
+        }
+    }
+
+    Some(quotient)
+}
+
 /// Computed integer square root using Newton's method.
 pub fn sqrt(value: i128) -> i128 {
     if value < 0 {

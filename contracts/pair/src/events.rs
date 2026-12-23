@@ -45,6 +45,11 @@ impl PairEvents {
         env.events().publish((symbol_short!("sync"),), (reserve_a, reserve_b));
     }
 
+    /// Emits an event when a swap succeeds but its volatility update is skipped.
+    pub fn volatility_update_skipped(env: &Env, error_code: u32) {
+        env.events().publish((symbol_short!("vol_skip"),), (error_code,));
+    }
+
     // Emits a flash_loan event after a successful flash loan.
     // Topics: ("flash_loan", receiver)
     // Data:   (amount_a, amount_b, fee_a, fee_b)
