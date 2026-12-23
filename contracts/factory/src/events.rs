@@ -99,6 +99,20 @@ impl FactoryEvents {
         env.events().publish((soroban_sdk::symbol_short!("setter"),), new_setter.clone());
     }
 
+    pub fn pair_lp_token_pause_set(env: &Env, pair: &Address, caller: &Address, paused: bool) {
+        env.events().publish(
+            (soroban_sdk::symbol_short!("lp_pause"), pair.clone()),
+            (caller.clone(), paused),
+        );
+    }
+
+    pub fn pair_stale_threshold_set(env: &Env, pair: &Address, caller: &Address, threshold: u32) {
+        env.events().publish(
+            (soroban_sdk::symbol_short!("stale_th"), pair.clone()),
+            (caller.clone(), threshold),
+        );
+    }
+
     pub fn protocol_fee_updated(
         env: &Env,
         old_fee_bps: u32,

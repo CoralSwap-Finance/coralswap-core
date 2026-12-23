@@ -370,8 +370,9 @@ impl Factory {
 
     /// Freezes an individual pair: it rejects `swap`, `mint`,
     /// `mint_with_one_token`, `burn_single_side` and `flash_loan` with
-    /// `PairError::ContractFrozen` until unfrozen. A proportional `burn` stays
-    /// open, so LPs can always withdraw their share.
+    /// `PairError::ContractFrozen` until unfrozen. The pair freeze itself does
+    /// not block a proportional `burn`; an LP-token pause is a separate
+    /// control that does block burns until the multisig unpauses the token.
     ///
     /// # Authorization (asymmetric on purpose)
     /// Freezing only stops activity and cannot move funds, and in an incident
@@ -652,20 +653,24 @@ impl Factory {
         storage::get_pair_fee_override(&env, &pair)
     }
 
-    /// Relays an LP token pause or unpause instruction to the specified pair contract.
+    /// Pauses the LP token for a pair. Only the multisig may unpause it through
+    /// `set_pair_lp_paused_by_governance`.
     ///
-    /// The caller must authenticate as the current `fee_to_setter`. The call is forwarded
-    /// to the pair contract via `PairClient`.
+    /// The caller must authenticate as the current `fee_to_setter`. LP-token
+    /// pauses block proportional burns as well as transfers, so restoring the
+    /// token requires the signer quorum.
     ///
     /// # Arguments
     /// * `env` - The Soroban host environment.
     /// * `setter` - The address claiming the governance setter role.
     /// * `pair` - The address of the pair contract to configure.
-    /// * `paused` - The new paused state for the LP token.
+    /// * `paused` - Must be `true`; unpausing requires the multisig.
     ///
     /// # Errors
     /// Returns `FactoryError::NotInitialized` if the factory has not been initialized.
     /// Returns `FactoryError::Unauthorized` if `setter` is not the current `fee_to_setter`.
+    /// Returns `FactoryError::Unauthorized` if `paused` is `false`.
+    /// Returns `FactoryError::PairNotFound` if `pair` was not created by this factory.
     pub fn set_pair_lp_token_paused(
         env: Env,
         setter: Address,
@@ -681,16 +686,48 @@ impl Factory {
             return Err(FactoryError::Unauthorized);
         }
 
+        if !storage::is_pair(&env, &pair) {
+            return Err(FactoryError::PairNotFound);
+        }
+
+        if !paused {
+            return Err(FactoryError::Unauthorized);
+        }
+
         PairClient::new(&env, &pair).set_lp_token_paused(&paused);
         storage::extend_instance_ttl(&env);
+        events::FactoryEvents::pair_lp_token_pause_set(&env, &pair, &setter, paused);
+
+        Ok(())
+    }
+
+    /// Relays an LP token pause or unpause instruction through the factory
+    /// multisig. Unlike the fee-setter relay, this entry point may unpause.
+    pub fn set_pair_lp_paused_by_governance(
+        env: Env,
+        signers: Vec<Address>,
+        pair: Address,
+        paused: bool,
+    ) -> Result<(), FactoryError> {
+        let storage = storage::get_factory_storage(&env).ok_or(FactoryError::NotInitialized)?;
+        governance::verify_multisig(&env, &storage.signers, &signers)?;
+
+        if !storage::is_pair(&env, &pair) {
+            return Err(FactoryError::PairNotFound);
+        }
+
+        PairClient::new(&env, &pair).set_lp_token_paused(&paused);
+        storage::extend_instance_ttl(&env);
+        let caller = signers.get(0).ok_or(FactoryError::Unauthorized)?;
+        events::FactoryEvents::pair_lp_token_pause_set(&env, &pair, &caller, paused);
 
         Ok(())
     }
 
     /// Relays a stale threshold update instruction to the specified pair contract.
     ///
-    /// The caller must authenticate as the current `fee_to_setter`. The call is forwarded
-    /// to the pair contract via `PairClient`.
+    /// The caller must authenticate as the current `fee_to_setter`. The pair
+    /// must have been created by this factory.
     ///
     /// # Arguments
     /// * `env` - The Soroban host environment.
@@ -701,6 +738,7 @@ impl Factory {
     /// # Errors
     /// Returns `FactoryError::NotInitialized` if the factory has not been initialized.
     /// Returns `FactoryError::Unauthorized` if `setter` is not the current `fee_to_setter`.
+    /// Returns `FactoryError::PairNotFound` if `pair` was not created by this factory.
     pub fn set_pair_stale_threshold(
         env: Env,
         setter: Address,
@@ -716,8 +754,13 @@ impl Factory {
             return Err(FactoryError::Unauthorized);
         }
 
+        if !storage::is_pair(&env, &pair) {
+            return Err(FactoryError::PairNotFound);
+        }
+
         PairClient::new(&env, &pair).set_stale_threshold(&threshold);
         storage::extend_instance_ttl(&env);
+        events::FactoryEvents::pair_stale_threshold_set(&env, &pair, &setter, threshold);
 
         Ok(())
     }

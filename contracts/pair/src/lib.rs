@@ -109,8 +109,8 @@ fn ensure_lp_token_not_paused(env: &Env) -> Result<(), PairError> {
 /// Guard for the price-moving and value-creating entry points (`swap`, `mint`,
 /// `mint_with_one_token`, `burn_single_side`, `flash_loan`) while the pool is
 /// frozen. A proportional `burn` is deliberately not guarded: it moves no price
-/// and lets LPs withdraw their share during an incident, so a freeze can never
-/// lock funds in the pool.
+/// and lets LPs withdraw their share during a pair freeze. A separate LP-token
+/// pause still prevents the burn until the token is unpaused.
 ///
 /// Returns [`PairError::ContractFrozen`] so an incident-response freeze is
 /// distinguishable at the call site from an LP-token pause, an authorization
@@ -615,7 +615,7 @@ impl Pair {
         let _guard = reentrancy::ReentrancyGuard::acquire(&env)?;
 
         // Deliberately open while the pool is frozen: a proportional exit moves
-        // no price, and LPs must always be able to withdraw (see `set_frozen`).
+        // no price. The independent LP-token pause guard below may still block it.
 
         let mut state = get_pair_state(&env).ok_or(PairError::NotInitialized)?;
         let contract = env.current_contract_address();

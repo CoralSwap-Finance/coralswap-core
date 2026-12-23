@@ -64,7 +64,7 @@ The Factory is the registry and governance hub of the protocol.
 - **Protocol fees**: The `fee_to_setter` address can set a protocol-wide fee recipient (`fee_to`) and fee rate (`fee_bps`, max 30 bps). Per-pair fee overrides (max 100 bps) are also supported.
   - **Disabling fees is explicit.** A *disabled* protocol fee is `fee_to = None`, which may be combined with any `fee_bps`; the pair then charges nothing. `fee_to = Some(addr)` with `fee_bps = 0` is rejected with `FactoryError::FeeDisabled`, because a live recipient collecting zero is indistinguishable from the disabled state in downstream accounting. Clear a fee by clearing `fee_to`, not by setting the rate to zero.
   - **A pair override of `0` means "no override"**, not "zero fee". `set_pair_fee(pair, 0, None)` removes the entry so the pair falls back to the dynamic/protocol fee; it must never be used to make a pool free, which would silently make every swap a zero-fee trade against the LPs' consent.
-- **Pair configuration relays**: In addition to per-pair fee overrides, the `fee_to_setter` governance role can configure pair-level parameters through factory entry points (`Factory::set_pair_lp_token_paused` and `Factory::set_pair_stale_threshold`). The pair verifies caller authorization against its stored `pair.factory` contract address.
+- **Pair configuration relays**: In addition to per-pair fee overrides, the `fee_to_setter` governance role can pause LP tokens and configure pair-level stale thresholds through factory entry points. Only the signer quorum can unpause LP tokens through `Factory::set_pair_lp_paused_by_governance`. All factory relays validate pair membership and emit caller/value events; the pair verifies caller authorization against its stored `pair.factory` contract address.
 - **Upgrades**: A timelocked upgrade mechanism (72-hour delay, ~51,840 ledgers) allows the Factory WASM to be replaced via `propose_upgrade` → `execute_upgrade`. Upgrades can be cancelled before execution.
 - **Pause, Resume & Freezing**: The protocol can be paused or resumed by multisig. Individual pairs can be frozen by the `fee_to_setter` address alone — the incident-response path, deliberately requiring a single address rather than a multisig round trip or pair-level credentials — via `freeze_pair` / `unfreeze_pair`. Dedicated events (`paused`, `unpaused`, `resumed`, `pair_frozen_event`, `pair_unfrozen_event`) and a public heartbeat sync (`sync()`) ensure indexers maintain up-to-date state. See [docs/INDEXER.md](docs/INDEXER.md).
 
@@ -81,22 +81,32 @@ see [Multi-Asset Pair Design](docs/MULTI_ASSET_PAIRS.md).
 - **Burn**: Burns LP tokens and returns pro-rata reserves. Supports standard two-sided burn and single-sided burn (with an internal swap leg).
 - **Flash Loans**: Lends reserve tokens to a receiver contract, requires repayment (principal + fee) in the same transaction.
 - **Oracle**: Tracks cumulative prices for TWAP queries (`consult_twap`). The accumulators live in a self-contained `OracleState` struct owned by the oracle module, rather than being duplicated on `PairStorage`; the pair only hands the oracle its reserves. The price history is a ring buffer capped at `MAX_OBSERVATIONS = 24`, so a pair's on-chain footprint is bounded no matter how often it is synced.
-- **LP token pause relay**: `Pair::set_lp_token_paused` and `Pair::is_lp_token_paused` proxy the pair's LP token. The pair is the LP token's `admin`, and it requires authorization from the factory contract address (`pair.factory.require_auth()`). The factory exposes `Factory::set_pair_lp_token_paused` authorized by the `fee_to_setter` role, which relays the instruction to the pair.
+- **LP token pause relay**: `Pair::set_lp_token_paused` and `Pair::is_lp_token_paused` proxy the pair's LP token. The pair is the LP token's `admin`, and it requires authorization from the factory contract address (`pair.factory.require_auth()`). The factory allows the `fee_to_setter` to pause a registered pair's LP token, while only the signer quorum can unpause it.
 - **Reentrancy Guard**: All state-mutating swap and burn paths are protected by a storage-based reentrancy lock.
 
 ### Pause Layering
 
-Pausing is a two-level mechanism, and the levels are deliberately not equivalent:
+The LP-token pause and pair freeze are separate controls with different exit
+semantics:
 
 | Level | Flag | Effect | Reachable by |
 | --- | --- | --- | --- |
-| LP token operations | `LpToken::is_paused` | Blocks all `transfer` / `transfer_from` / `approve` / `permit` | factory `fee_to_setter` via `Factory::set_pair_lp_token_paused` -> `Pair::set_lp_token_paused` |
-| Liquidity provision | Pair-side pause flag | Blocks `mint` and `mint_with_one_token` and `burn`, but **not** transfers | factory signers via `Factory::freeze_pair` |
-| Trading & value movement | Pair-side `DataKey::Frozen` | Blocks `swap`, `mint`, `mint_with_one_token`, `burn_single_side` and `flash_loan`; a proportional `burn` stays open so LPs can always exit | freeze: factory `fee_to_setter` alone or the factory signers via `Factory::freeze_pair`; unfreeze: factory signers only via `Factory::unfreeze_pair` |
+| LP token operations | `LpToken::is_paused` | Blocks `transfer`, `transfer_from`, `mint`, `burn` and `burn_from`. `approve`, `increase_allowance`, `permit` and views remain available. Because `Pair::burn` burns LP through the token, proportional withdrawals are also blocked until unpaused. | Pause: factory `fee_to_setter` via `Factory::set_pair_lp_token_paused`. Unpause: factory signer quorum via `Factory::set_pair_lp_paused_by_governance`. |
+| Pair freeze | Pair-side `DataKey::Frozen` | Blocks `swap`, `mint`, `mint_with_one_token`, `burn_single_side` and `flash_loan`; a proportional `burn` stays open. LP-token transfers remain available. | Freeze: factory `fee_to_setter` alone or signer quorum via `Factory::freeze_pair`. Unfreeze: signer quorum only via `Factory::unfreeze_pair`. |
 
-The liquidity-level flag is separate from the token-level one on purpose: freezing a pool's *liquidity* is a governance action, whereas halting *all* LP token movement is an incident-response action. A halted pool can still be unwound by holders who already hold LP tokens.
+An LP-token pause is the more restrictive emergency control: holders cannot
+transfer or redeem LP until the signer quorum unpauses the token. A pair freeze
+halts price-moving activity while leaving proportional exits open.
+The pair test `paused_lp_token_blocks_pair_burn` pins the LP-token pause
+withdrawal behavior.
 
-The freeze level is the third tier and the only one reachable by a single address. It is written twice — once in the factory's registry (`is_pair_frozen`, used by `freeze_pair` itself as an `is_pair` gate) and once in the pair, where enforcement actually happens (`Pair::set_frozen`, which only the factory contract may call). The flag returns `PairError::ContractFrozen` (125) before any funds move, so a refused swap leaves reserves untouched; `FactoryError::PairFreezeFailed` (17) covers a failed cross-contract call into the pair.
+The pair-freeze flag is written twice — once in the factory's registry
+(`is_pair_frozen`, used by `freeze_pair` itself as an `is_pair` gate) and once
+in the pair, where enforcement actually happens (`Pair::set_frozen`, which
+only the factory contract may call). The flag returns
+`PairError::ContractFrozen` (125) before any funds move, so a refused swap
+leaves reserves untouched; `FactoryError::PairFreezeFailed` (17) covers a
+failed cross-contract call into the pair.
 
 Mints and burns that the pause rejects return typed errors — `LpTokenPaused` (122), `LpTokenUnavailable` (123), `LpTokenRejected` (124) — rather than a bare host abort, so indexers and callers can distinguish an intentional pause from a genuine authorization failure.
 
