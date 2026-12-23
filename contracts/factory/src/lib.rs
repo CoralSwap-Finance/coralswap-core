@@ -194,18 +194,13 @@ impl Factory {
         storage::set_is_lp_token(&env, &lp_token_address, true);
 
         let pair_index = factory_storage.pair_count;
+        storage::set_pair_at(&env, pair_index, &pair_address);
         factory_storage.pair_count += 1;
         storage::set_factory_storage(&env, &factory_storage);
-
-        let mut pair_list = storage::get_pair_list(&env);
-        pair_list.push_back(pair_address.clone());
-        storage::set_pair_list(&env, &pair_list);
         storage::extend_instance_ttl(&env);
 
-        // Keep total_pairs counter in strict lockstep with the list length.
-        // This is the canonical source of truth for off-chain pagination:
-        // a single u32 read vs a full Vec deserialisation.
-        storage::set_total_pairs(&env, pair_list.len());
+        // Keep the global count in strict lockstep with the indexed entries.
+        storage::set_total_pairs(&env, factory_storage.pair_count);
 
         // 5. Emit event
         events::FactoryEvents::pair_created(&env, &token_0, &token_1, &pair_address, pair_index);
@@ -277,9 +272,9 @@ impl Factory {
     /// Returns a paginated slice of pair addresses in exact storage creation order (FIFO).
     ///
     /// # Ordering & Pagination Contract (issue #387)
-    /// Pairs are appended to internal storage (`PairList`) sequentially as they are
-    /// created and are NEVER reordered or removed. This guarantees stable, deterministic
-    /// pagination across arbitrary offsets and limits:
+    /// Pairs are stored under `PairAt(index)` in persistent storage as they are
+    /// created and are NEVER reordered or removed. This guarantees stable,
+    /// deterministic pagination across arbitrary offsets and limits:
     /// - Index 0 is permanently the first pair ever created by this factory.
     /// - For any index `i`, `pair[i]` remains invariant as subsequent pairs are added.
     /// - Paginating with `offset = k * limit` guarantees complete coverage with zero
@@ -295,16 +290,13 @@ impl Factory {
         if limit > 50 {
             return Err(FactoryError::LimitTooHigh);
         }
-        let pair_list = storage::get_pair_list(&env);
         let mut result = Vec::new(&env);
-        let total = pair_list.len();
+        let total = storage::get_total_pairs(&env);
+        let end = offset.saturating_add(limit).min(total);
 
-        let start = offset;
-        let end = (offset + limit).min(total);
-        if start < total {
-            for i in start..end {
-                result.push_back(pair_list.get(i).unwrap());
-            }
+        for index in offset..end {
+            let pair = storage::get_pair_at(&env, index).ok_or(FactoryError::PairIndexMissing)?;
+            result.push_back(pair);
         }
         Ok(result)
     }
@@ -317,7 +309,8 @@ impl Factory {
     /// Returns the total number of pairs ever created by this factory.
     ///
     /// This counter is stored under its own dedicated storage key and updated
-    /// in strict lockstep with the `PairList` inside [`Factory::create_pair`].
+    /// in strict lockstep with the indexed `PairAt` entries written by
+    /// [`Factory::create_pair`].
     /// Reading it costs a single instance-storage lookup (one `u32`) rather
     /// than deserialising the full `FactoryStorage` blob, making it the
     /// preferred source for off-chain "count-before-batch" pagination.
@@ -615,6 +608,10 @@ impl Factory {
 
         if setter != storage.fee_to_setter {
             return Err(FactoryError::Unauthorized);
+        }
+
+        if !storage::is_pair(&env, &pair) {
+            return Err(FactoryError::PairNotFound);
         }
 
         if fee_bps > MAX_PAIR_FEE_BPS {

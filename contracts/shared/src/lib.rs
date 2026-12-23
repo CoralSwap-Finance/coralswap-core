@@ -20,9 +20,9 @@
 //! [`INSTANCE_TTL_THRESHOLD`] (3.5 days) back out to
 //! [`INSTANCE_TTL_EXTEND_TO`] (7 days). Persistent LP entries live longer
 //! ([`LP_PERSISTENT_THRESHOLD`] / [`LP_PERSISTENT_EXTEND_TO`]) because wallet
-//! balances must survive idle periods. The factory uses its own longer bump
-//! ([`FACTORY_INSTANCE_THRESHOLD`] / [`FACTORY_INSTANCE_BUMP_AMOUNT`]) since
-//! it stores the pair registry.
+//! balances must survive idle periods. The factory uses a longer instance
+//! bump for global configuration and a separate persistent-entry policy for
+//! the pair registry.
 
 use ethnum::U256;
 use soroban_sdk::{xdr::ToXdr, Address, Bytes, Env, String};
@@ -152,6 +152,12 @@ pub const FACTORY_INSTANCE_BUMP_AMOUNT: u32 = 518_400;
 pub fn extend_factory_instance_ttl(env: &Env) {
     env.storage().instance().extend_ttl(FACTORY_INSTANCE_THRESHOLD, FACTORY_INSTANCE_BUMP_AMOUNT);
 }
+
+/// Factory persistent-entry threshold: ~1 day.
+pub const FACTORY_PERSISTENT_THRESHOLD: u32 = 17_280;
+
+/// Factory persistent-entry extend-to: ~30 days.
+pub const FACTORY_PERSISTENT_EXTEND_TO: u32 = 518_400;
 
 // ─────────────────────────────────────────────
 // LP-token persistent TTL
