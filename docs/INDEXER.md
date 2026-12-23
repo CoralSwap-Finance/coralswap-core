@@ -83,7 +83,7 @@ Emitted whenever a new liquidity pair is deployed:
 | `flash_loan` | `Symbol("flash_loan")` | `receiver: Address` | `(amount_a: i128, amount_b: i128, fee_a: i128, fee_b: i128, fee_bps: u32)` | Flash loan completed. Zero-amount calls no-op without emitting. |
 | `burn_ss` | `Symbol("burn_ss")` | `to: Address` | `(lp_amount: i128, preferred_token: Address, total_out: i128)` | Single-sided liquidity burn. |
 | `mint_1t` | `Symbol("mint_1t")` | `sender: Address` | `(token_in: Address, amount_in: i128, swap_amount: i128, lp_minted: i128)` | Single-sided liquidity mint. |
-| `protocol_fee` | `Symbol("protocol_fee")` | `fee_to: Address` | `(amount_a: i128, amount_b: i128)` | Accumulated protocol fees distributed. |
+| `protocol_fee_collected` | `Symbol("protocol_fee_collected")` | — | `(fee_to: Address, amount_a: i128, amount_b: i128, fee_bps: u32)` | Accumulated protocol fees distributed. |
 
 ### 3.1 Swap Topic Shape
 

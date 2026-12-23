@@ -15,14 +15,9 @@
 //! | `set_pair_stale_threshold`  | `(setter, pair, threshold)`                                   | the `fee_to_setter` |
 //! | `freeze_pair`              | `(signers, pair)`                                             | the `fee_to_setter` alone, or the signer quorum |
 //! | `unfreeze_pair`            | `(signers, pair)`                                             | the signer quorum only |
-//! | `deposit_protocol_fee`     | `(pair, token, amount)`                                       | the `pair`          |
 //!
 //! Each setter entry point takes the claimed setter as an explicit argument and
 //! then checks it against storage, so the authorization is bound to a specific
-//! address *and* a specific argument list. `deposit_protocol_fee` is covered
-//! negatively only: its authorizer is a deployed contract, and
-//! `Env::mock_auths` would overwrite that contract with its mock checker (see
-//! the pair matrix for the full explanation).
 
 #![cfg(test)]
 
@@ -40,7 +35,7 @@ struct Ctx {
     setter: Address,
     stranger: Address,
     /// A stand-in for a deployed pair. `set_pair_fee` and
-    /// `deposit_protocol_fee` only compare addresses, so the authorization
+    /// `set_pair_fee` only compares addresses, so the authorization
     /// tests do not need a real pair contract.
     pair: Address,
     token: Address,
@@ -322,29 +317,10 @@ fn every_gated_entry_point_fails_with_no_authorization_at_all() {
     assert!(c.factory.try_set_pair_lp_token_paused(&c.setter, &c.pair, &true).is_err());
     assert!(c.factory.try_set_pair_stale_threshold(&c.setter, &c.pair, &500u32).is_err());
     assert!(c.factory.try_set_fee_to_setter(&c.setter, &c.stranger).is_err());
-    assert!(c.factory.try_deposit_protocol_fee(&c.pair, &c.token, &1_000i128).is_err());
 
     assert_eq!(c.factory.fee_to(), Some(c.recipient));
     assert_eq!(c.factory.get_pair_fee_override(&c.pair), None);
     assert_eq!(c.factory.fee_to_setter(), Some(c.setter));
-}
-
-#[test]
-fn deposit_protocol_fee_rejects_a_stranger_acting_as_the_pair() {
-    let c = Ctx::new();
-    c.set_fee_to(&c.recipient, 30);
-
-    auth::allow(
-        &c.env,
-        &c.stranger,
-        &c.factory_id,
-        "deposit_protocol_fee",
-        auth_args!(&c.env, c.pair.clone(), c.token.clone(), 1_000i128),
-    );
-    assert!(
-        c.factory.try_deposit_protocol_fee(&c.pair, &c.token, &1_000i128).is_err(),
-        "only the pair itself may deposit protocol fees"
-    );
 }
 
 // ─────────────────────────────────────────────
