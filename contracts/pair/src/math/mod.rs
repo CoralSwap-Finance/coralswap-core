@@ -1,5 +1,7 @@
 //! Fixed-point arithmetic helpers for price and reserve calculations.
 //! All values use 1e14 scaling to maintain precision without floating point.
+pub mod tick;
+
 use ethnum::U256;
 
 use coralswap_shared::QuoteError;
