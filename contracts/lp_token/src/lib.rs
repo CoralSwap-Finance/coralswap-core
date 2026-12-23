@@ -27,7 +27,8 @@ use storage::{AllowanceEntry, LpTokenKey, TokenMetadata};
 
 // Shared LP persistent TTL policy (issue #390). See coralswap-shared for cadence math.
 use coralswap_shared::{
-    LP_PERSISTENT_EXTEND_TO as TTL_EXTEND_TO, LP_PERSISTENT_THRESHOLD as TTL_THRESHOLD,
+    extend_lp_instance_ttl, LP_PERSISTENT_EXTEND_TO as TTL_EXTEND_TO,
+    LP_PERSISTENT_THRESHOLD as TTL_THRESHOLD,
 };
 
 #[contract]
@@ -85,6 +86,8 @@ impl LpToken {
         // Initialize paused state to false
         env.storage().instance().set(&LpTokenKey::Paused, &false);
 
+        extend_lp_instance_ttl(&env);
+
         Ok(())
     }
 
@@ -104,6 +107,7 @@ impl LpToken {
 
         // Atomically update admin
         env.storage().instance().set(&LpTokenKey::Admin, &new_admin);
+        extend_lp_instance_ttl(&env);
 
         // Emit AdminTransferred event
         env.events().publish((soroban_sdk::symbol_short!("adm_xfer"), old_admin, new_admin), ());
@@ -157,6 +161,7 @@ impl LpToken {
 
         // Set paused state
         env.storage().instance().set(&LpTokenKey::Paused, &true);
+        extend_lp_instance_ttl(&env);
 
         // Emit Paused event
         env.events().publish((soroban_sdk::symbol_short!("paused"), admin), ());
@@ -175,6 +180,7 @@ impl LpToken {
 
         // Set paused state
         env.storage().instance().set(&LpTokenKey::Paused, &false);
+        extend_lp_instance_ttl(&env);
 
         // Emit Unpaused event
         env.events().publish((soroban_sdk::symbol_short!("unpaused"), admin), ());
@@ -218,8 +224,12 @@ impl LpToken {
         deadline: u32,
         signature: BytesN<64>,
     ) -> Result<(), LpTokenError> {
-        if env.ledger().sequence() > deadline {
+        let current_ledger = env.ledger().sequence();
+        if current_ledger > deadline {
             return Err(LpTokenError::PermitExpired);
+        }
+        if deadline > current_ledger.saturating_add(env.storage().max_ttl()) {
+            return Err(LpTokenError::InvalidExpiration);
         }
 
         let nonce = Self::nonce(env.clone(), owner.clone());
@@ -240,6 +250,13 @@ impl LpToken {
         let digest_bytes: Bytes = digest.into();
         env.crypto().ed25519_verify(&pk_bytes, &digest_bytes, &signature);
 
+        Self::apply_permit(&env, &owner, &spender, amount, deadline);
+
+        Ok(())
+    }
+
+    fn apply_permit(env: &Env, owner: &Address, spender: &Address, amount: i128, deadline: u32) {
+        let nonce = Self::nonce(env.clone(), owner.clone());
         let key = LpTokenKey::Allowance(owner.clone(), spender.clone());
         let allowance_entry = AllowanceEntry { amount, expiration_ledger: deadline };
         env.storage().persistent().set(&key, &allowance_entry);
@@ -250,8 +267,7 @@ impl LpToken {
         let nonce_key = LpTokenKey::Nonce(owner.clone());
         env.storage().persistent().set(&nonce_key, &(nonce + 1));
         env.storage().persistent().extend_ttl(&nonce_key, TTL_THRESHOLD, TTL_EXTEND_TO);
-
-        Ok(())
+        extend_lp_instance_ttl(env);
     }
 
     fn permit_digest(
@@ -284,8 +300,13 @@ impl LpToken {
         from.require_auth();
 
         // Validate expiration ledger (unless setting to 0)
-        if amount != 0 && expiration_ledger <= env.ledger().sequence() {
-            return Err(LpTokenError::InvalidExpiration);
+        if amount != 0 {
+            let current_ledger = env.ledger().sequence();
+            if expiration_ledger <= current_ledger
+                || expiration_ledger > current_ledger.saturating_add(env.storage().max_ttl())
+            {
+                return Err(LpTokenError::InvalidExpiration);
+            }
         }
 
         let key = LpTokenKey::Allowance(from.clone(), spender.clone());
@@ -307,6 +328,7 @@ impl LpToken {
             (soroban_sdk::symbol_short!("approve"), from, spender),
             (amount, expiration_ledger),
         );
+        extend_lp_instance_ttl(&env);
 
         Ok(())
     }
@@ -342,6 +364,7 @@ impl LpToken {
 
         // Perform the transfer
         Self::transfer_internal(&env, &from, &to, amount)?;
+        extend_lp_instance_ttl(&env);
 
         Ok(())
     }
@@ -379,6 +402,7 @@ impl LpToken {
 
         // Perform the transfer
         Self::transfer_internal(&env, &from, &to, amount)?;
+        extend_lp_instance_ttl(&env);
 
         Ok(())
     }
@@ -428,6 +452,7 @@ impl LpToken {
 
         // Emit mint event
         env.events().publish((soroban_sdk::symbol_short!("mint"), admin, to), amount);
+        extend_lp_instance_ttl(&env);
 
         Ok(())
     }
@@ -463,6 +488,7 @@ impl LpToken {
 
         // Emit burn event
         env.events().publish((soroban_sdk::symbol_short!("burn"), from), amount);
+        extend_lp_instance_ttl(&env);
 
         Ok(())
     }
@@ -493,6 +519,7 @@ impl LpToken {
             total_supply.checked_sub(amount).ok_or(LpTokenError::InsufficientBalance)?;
         env.storage().instance().set(&LpTokenKey::TotalSupply, &new_total_supply);
         env.events().publish((soroban_sdk::symbol_short!("burn"), from), amount);
+        extend_lp_instance_ttl(&env);
         Ok(())
     }
 

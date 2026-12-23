@@ -14,13 +14,16 @@
 //! - 3.5 days    ~= 60_480 ledgers (half of [`INSTANCE_TTL_EXTEND_TO`])
 //! - 7 days      ~= 120_960 ledgers
 //! - 30 days     ~= 518_400 ledgers
+//! - 35 days     ~= 604_800 ledgers
 //! - 60 days     ~= 1_036_800 ledgers
 //!
 //! The instance-TTL policy extends when remaining TTL falls below
 //! [`INSTANCE_TTL_THRESHOLD`] (3.5 days) back out to
-//! [`INSTANCE_TTL_EXTEND_TO`] (7 days). Persistent LP entries live longer
-//! ([`LP_PERSISTENT_THRESHOLD`] / [`LP_PERSISTENT_EXTEND_TO`]) because wallet
-//! balances must survive idle periods. The factory uses its own longer bump
+//! [`INSTANCE_TTL_EXTEND_TO`] (7 days). LP instance and persistent entries use
+//! a longer window ([`LP_INSTANCE_TTL_THRESHOLD`] /
+//! [`LP_INSTANCE_TTL_EXTEND_TO`] and [`LP_PERSISTENT_THRESHOLD`] /
+//! [`LP_PERSISTENT_EXTEND_TO`]) so monthly LP-token use keeps configuration,
+//! balances, and allowances alive. The factory uses its own longer bump
 //! ([`FACTORY_INSTANCE_THRESHOLD`] / [`FACTORY_INSTANCE_BUMP_AMOUNT`]) since
 //! it stores the pair registry.
 
@@ -154,14 +157,35 @@ pub fn extend_factory_instance_ttl(env: &Env) {
 }
 
 // ─────────────────────────────────────────────
+// LP-token instance TTL
+// ─────────────────────────────────────────────
+
+/// LP instance-entry threshold: ~35 days, so a monthly write refreshes it.
+pub const LP_INSTANCE_TTL_THRESHOLD: u32 = 604_800;
+
+/// LP instance-entry extend-to: ~60 days.
+pub const LP_INSTANCE_TTL_EXTEND_TO: u32 = 1_036_800;
+
+const _: () = assert!(LP_INSTANCE_TTL_EXTEND_TO >= LP_INSTANCE_TTL_THRESHOLD);
+
+/// Extend the LP token's contract instance entry to the shared LP policy.
+pub fn extend_lp_instance_ttl(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(LP_INSTANCE_TTL_THRESHOLD, LP_INSTANCE_TTL_EXTEND_TO);
+}
+
+// ─────────────────────────────────────────────
 // LP-token persistent TTL
 // ─────────────────────────────────────────────
 
-/// LP persistent-entry threshold: ~30 days.
-pub const LP_PERSISTENT_THRESHOLD: u32 = 518_400;
+/// LP persistent-entry threshold: ~35 days, so a monthly write refreshes it.
+pub const LP_PERSISTENT_THRESHOLD: u32 = 604_800;
 
 /// LP persistent-entry extend-to: ~60 days.
 pub const LP_PERSISTENT_EXTEND_TO: u32 = 1_036_800;
+
+const _: () = assert!(LP_PERSISTENT_EXTEND_TO >= LP_PERSISTENT_THRESHOLD);
 
 // ─────────────────────────────────────────────
 // Protocol version (issue #383)

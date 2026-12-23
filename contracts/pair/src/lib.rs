@@ -69,11 +69,13 @@ pub trait LpTokenInterface {
     fn unpause(env: Env) -> Result<(), LpTokenClientError>;
 }
 
-/// Returns `true` when the pair's LP token is currently paused (issue #313).
+/// Returns the live pause state when the LP token can be queried (issue #313).
 ///
-/// This reads through to the LP token, so it is authoritative. It is a view and
-/// not on the mint/burn/swap path, so the nested call is affordable here; the
-/// hot path uses the cached flag instead — see [`ensure_lp_token_not_paused`].
+/// This is an informational bool view, so a failed nested read is represented
+/// as `false` for ABI compatibility. That fail-open result is not used as an
+/// authorization or state-changing guard: pair operations use the cached flag
+/// set by `set_lp_token_paused`, and LP-token `mint`/`burn` calls enforce the
+/// token's own pause state and propagate invocation failures.
 fn lp_token_is_paused(env: &Env, lp_token: &Address) -> bool {
     LpTokenClient::new(env, lp_token).try_is_paused().unwrap_or(Ok(false)).unwrap_or(false)
 }
@@ -1391,9 +1393,10 @@ impl Pair {
 
     /// Returns `true` when this pair's LP token is paused.
     ///
-    /// Fails closed to `false` only in the sense that an unreadable token is
-    /// reported as not paused; [`set_lp_token_paused`] is the write path and
-    /// [`PairError::LpTokenPaused`] remains the authority on every mint/burn.
+    /// An unreadable token is reported as `false` because this bool view cannot
+    /// represent an unavailable status. The result is informational only:
+    /// state-changing paths use the locally cached pause flag, and the LP
+    /// token remains authoritative for mint/burn operations.
     pub fn is_lp_token_paused(env: Env) -> bool {
         let pair = match get_pair_state(&env) {
             Some(p) => p,
