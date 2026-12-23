@@ -52,12 +52,21 @@ pub fn mul_div(a: i128, b: i128, denominator: i128) -> Option<i128> {
 }
 
 /// Computed integer square root using Newton's method.
-pub fn sqrt(value: i128) -> i128 {
+///
+/// Returns the floor of the true square root.
+///
+/// # Errors
+/// - `PairError::InvalidInput` if `value` is negative.
+pub fn sqrt(value: i128) -> Result<i128, PairError> {
     if value < 0 {
-        panic!("sqrt received negative input");
+        return Err(PairError::InvalidInput);
     }
+    // Iterate in u128: in i128 the first Newton step `(x + 1) / 2` overflows
+    // for `value == i128::MAX`. The result is at most sqrt(i128::MAX), which
+    // fits back into i128.
+    let value = value as u128;
     if value == 0 {
-        return 0;
+        return Ok(0);
     }
     let mut x = value;
     let mut y = (x + 1) / 2;
@@ -65,7 +74,7 @@ pub fn sqrt(value: i128) -> i128 {
         x = y;
         y = (x + value / x) / 2;
     }
-    x
+    Ok(x as i128)
 }
 
 /// Constant-product output amount (Uniswap V2 style) for a swap of
@@ -103,11 +112,13 @@ pub fn get_amount_out(
 ///
 /// # Errors
 /// - `PairError::Overflow` if the product overflows.
+/// - `PairError::InvalidInput` if the product is negative (exactly one of
+///   the amounts is negative).
 /// - `PairError::InsufficientLiquidityMinted` if subtracting the locked
 ///   minimum liquidity underflows (deposit too small).
 pub fn initial_liquidity(amount_a: i128, amount_b: i128) -> Result<i128, PairError> {
     let product = amount_a.checked_mul(amount_b).ok_or(PairError::Overflow)?;
-    sqrt(product).checked_sub(MINIMUM_LIQUIDITY).ok_or(PairError::InsufficientLiquidityMinted)
+    sqrt(product)?.checked_sub(MINIMUM_LIQUIDITY).ok_or(PairError::InsufficientLiquidityMinted)
 }
 
 /// LP tokens minted for a subsequent proportional deposit given the current
