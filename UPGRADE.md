@@ -216,14 +216,25 @@ This is equivalent to removing the old field and adding a new one — the same r
 
 The Factory's upgrade mechanism only covers the **Factory contract itself**. Pair and LP Token contracts are deployed from WASM hashes stored in the Factory.
 
-To deploy new versions of Pair or LP Token contracts:
+To deploy new versions of Pair contracts, rotate the Factory's stored pair hash:
 
-1. Install the new WASM on-chain and record the hash.
-2. Update the stored `pair_wasm_hash` or `lp_token_wasm_hash` in the Factory (this requires a Factory code change to expose a setter, or a Factory upgrade that updates these values).
+1. Install the new Pair WASM on-chain and record its hash.
+2. Call the multisig-gated setter (strict majority of registered signers, same quorum as the other governance entry points):
+   ```bash
+   stellar contract invoke --id $FACTORY_ID --source signer1 --network mainnet -- \
+     set_pair_wasm_hash --signers '["<SIGNER_1>", "<SIGNER_2>"]' --new_pair_wasm_hash $NEW_PAIR_HASH
+   ```
+   The call emits a `wasm_hash` event carrying `(old_hash, new_hash)`.
 3. **Existing pairs are not affected** — they continue running the WASM they were deployed with.
-4. Only **newly created pairs** will use the updated WASM hash.
+4. Only **newly created pairs** (via `create_pair`) deploy from the updated hash.
 
-> Upgrading existing Pair contracts individually would require each Pair to have its own upgrade mechanism, which is not implemented in V1. Plan for this if per-pair upgrades are needed.
+Because each pair's address is derived from a salt of its two token addresses, a new pair can never collide with an existing one; old pairs keep their own code and storage while new pools run the rotated WASM.
+
+### Upgrade ordering
+
+The intended order is: audit the new Pair WASM → install it → rotate the Factory hash → create new pairs from it. Old pairs stay live throughout and do not need to be touched. This ordering is covered by the factory test `test_pair_wasm_hash_rotation_keeps_old_pairs_and_deploys_new_code`, which rotates to a distinct Pair WASM and asserts that the old pair still reports its original version and LP token while a newly created pair returns the new version and emits the new code's marker event.
+
+> Upgrading existing Pair contracts individually would require each Pair to have its own upgrade mechanism, which is not implemented in V1. Plan for this if per-pair upgrades are needed. LP-token hash rotation and liquidity migration are not handled by this setter.
 
 ## Emergency Procedures
 

@@ -64,7 +64,8 @@ mod factory_tests {
         let signer_1 = Address::generate(&env);
         let signer_2 = Address::generate(&env);
         let signer_3 = Address::generate(&env);
-        let fee_to_setter = Address::generate(&env);
+        // initialize requires the fee setter to be one of the multisig signers.
+        let fee_to_setter = signer_3.clone();
 
         // Upload real WASM so deployer().deploy() produces working contracts.
         let pair_wasm = load_wasm("coralswap_pair.wasm");
@@ -1253,6 +1254,87 @@ mod factory_tests {
 
         let all = env.events().all();
         assert_eq!(all.events().len(), 1, "set_pair_fee must emit exactly one event on success");
+    }
+
+    // ── Pair wasm-hash rotation / upgrade ordering (issue #335) ─────────────
+
+    #[allow(dead_code)]
+    #[soroban_sdk::contractclient(name = "PairMarkerClient")]
+    trait PairMarkerInterface {
+        fn version(env: Env) -> u32;
+        fn marker(env: Env) -> soroban_sdk::Symbol;
+        fn lp_token(env: Env) -> Address;
+    }
+
+    #[test]
+    fn test_pair_wasm_hash_rotation_keeps_old_pairs_and_deploys_new_code() {
+        let (env, client, token_a, token_b, factory, _, signers) = setup_env();
+
+        // Pair created before the rotation runs the original Pair WASM (v1).
+        let old_pair = client.create_pair(&token_a, &token_b);
+        let old_pair_client = PairMarkerClient::new(&env, &old_pair);
+        assert_eq!(old_pair_client.version(), coralswap_shared::PROTOCOL_VERSION);
+        let old_lp = old_pair_client.lp_token();
+
+        let old_hash = client.get_pair_wasm_hash();
+        let v2_wasm = load_wasm("coralswap_mock_pair_v2.wasm");
+        let v2_hash = env.deployer().upload_contract_wasm(Bytes::from_slice(&env, &v2_wasm));
+        assert_ne!(old_hash, v2_hash);
+
+        // Rotation is multisig-gated: a single signer is below the 2-of-3 quorum.
+        let below_quorum = Vec::from_array(&env, [signers.get(0).unwrap()]);
+        assert_eq!(
+            client.try_set_pair_wasm_hash(&below_quorum, &v2_hash).unwrap_err().unwrap(),
+            FactoryError::InsufficientSignatures
+        );
+        assert_eq!(client.get_pair_wasm_hash(), old_hash);
+
+        let quorum = Vec::from_array(&env, [signers.get(0).unwrap(), signers.get(1).unwrap()]);
+        client.set_pair_wasm_hash(&quorum, &v2_hash);
+
+        // The rotation event carries both the old and new hash. Assert it before
+        // any getter call, since `events().all()` only reports the last call.
+        assert_eq!(
+            env.events().all(),
+            Vec::from_array(
+                &env,
+                [(
+                    factory.clone(),
+                    Vec::from_array(&env, [symbol_short!("wasm_hash").into_val(&env)]),
+                    (old_hash.clone(), v2_hash.clone()).into_val(&env),
+                )]
+            )
+        );
+        assert_eq!(client.get_pair_wasm_hash(), v2_hash);
+
+        // The old pair still runs v1 code and its LP token remains reachable.
+        assert_eq!(old_pair_client.version(), coralswap_shared::PROTOCOL_VERSION);
+        assert_eq!(old_pair_client.lp_token(), old_lp);
+
+        // A pair created afterwards deploys from the new hash and proves it by
+        // returning version 2 and emitting the v2 marker event.
+        let token_c = Address::generate(&env);
+        let token_d = Address::generate(&env);
+        let new_pair = client.create_pair(&token_c, &token_d);
+        assert_ne!(new_pair, old_pair);
+        let new_pair_client = PairMarkerClient::new(&env, &new_pair);
+        assert_eq!(new_pair_client.version(), 2);
+        assert_eq!(new_pair_client.marker(), symbol_short!("v2"));
+        assert_eq!(
+            env.events().all(),
+            Vec::from_array(
+                &env,
+                [(
+                    new_pair.clone(),
+                    Vec::from_array(&env, [symbol_short!("pair_v2").into_val(&env)]),
+                    ().into_val(&env),
+                )]
+            )
+        );
+
+        // And the old pair is still untouched and functional after the new one exists.
+        assert_eq!(old_pair_client.version(), coralswap_shared::PROTOCOL_VERSION);
+        assert_eq!(old_pair_client.lp_token(), old_lp);
     }
 
     // ── Wasm hash views ──────────────────────────────────────────────────────

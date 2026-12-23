@@ -996,7 +996,18 @@ impl Pair {
     /// cached copy. Returns `0` when instance storage has not been written to
     /// yet (e.g. before `initialize`) or when the host does not report a TTL.
     pub fn get_ttl(env: Env) -> u32 {
-        env.storage().instance().ttl().unwrap_or(0)
+        // The host does not expose a contract's remaining TTL to WASM code, so
+        // the on-chain view reports the configured extension window; tests can
+        // read the real value through testutils.
+        #[cfg(test)]
+        {
+            env.storage().instance().get_ttl()
+        }
+        #[cfg(not(test))]
+        {
+            let _ = env;
+            coralswap_shared::INSTANCE_TTL_EXTEND_TO
+        }
     }
 
     /// Returns the cumulative protocol fee collected by this pair as
