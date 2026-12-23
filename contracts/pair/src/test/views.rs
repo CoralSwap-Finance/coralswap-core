@@ -110,7 +110,6 @@ fn test_get_reserves_after_state_change() {
         reserve_a: 1000,
         reserve_b: 2000,
         block_timestamp_last: 12345,
-        k_last: 2000000,
     };
 
     // Hack: use env to invoke bare function or just use pair_client which invokes `Pair` under the hood.

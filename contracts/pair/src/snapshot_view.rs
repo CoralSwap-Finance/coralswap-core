@@ -3,6 +3,7 @@
 //! Extended view returning reserves + block_timestamp_last + cumulative prices
 //! for TWAP (Time-Weighted Average Price) consumers.
 
+use ethnum::U256;
 use soroban_sdk::{contracttype, Env};
 
 /// Comprehensive snapshot for TWAP consumers
@@ -48,7 +49,19 @@ pub fn get_snapshot(env: &Env) -> PairSnapshot {
     let (price0_cumulative, price1_cumulative) = get_cumulative_prices(env);
 
     // Calculate current K
-    let k_last = reserve0.checked_mul(reserve1).unwrap_or(0);
+    let k_last = match (u128::try_from(reserve0), u128::try_from(reserve1)) {
+        (Ok(reserve0), Ok(reserve1)) => U256::from(reserve0)
+            .checked_mul(U256::from(reserve1))
+            .and_then(|value| {
+                if value <= U256::from(i128::MAX as u128) {
+                    i128::try_from(value.as_u128()).ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0),
+        _ => 0,
+    };
 
     PairSnapshot {
         reserve0,

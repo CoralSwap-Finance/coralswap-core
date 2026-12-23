@@ -126,7 +126,6 @@ fn pair_state_stores_correct_addresses() {
         assert_eq!(state.token_a, token_a);
         assert_eq!(state.token_b, token_b);
         assert_eq!(state.lp_token, lp_token);
-        assert_eq!(state.k_last, 0);
     });
 }
 
@@ -141,12 +140,11 @@ fn init_state_is_coherent() {
         let state = get_pair_state(&env).expect("PairStorage missing");
         let fee = get_fee_state(&env).expect("FeeState missing");
 
-        // Reserves and k_last all start empty together. The cumulative-price
+        // Reserves start empty together. The cumulative-price
         // accumulators live on the oracle state, not on PairStorage (issue
         // #312), and start at zero there.
         assert_eq!(state.reserve_a, 0);
         assert_eq!(state.reserve_b, 0);
-        assert_eq!(state.k_last, state.reserve_a * state.reserve_b);
         assert_eq!(state.block_timestamp_last, env.ledger().timestamp());
 
         let oracle = get_oracle_state(&env);

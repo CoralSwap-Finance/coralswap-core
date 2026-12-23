@@ -201,7 +201,6 @@ impl Pair {
             reserve_a: 0,
             reserve_b: 0,
             block_timestamp_last: env.ledger().timestamp(),
-            k_last: 0,
         };
 
         set_pair_state(&env, &state);
@@ -301,7 +300,6 @@ impl Pair {
 
         state.reserve_a = balance_a;
         state.reserve_b = balance_b;
-        state.k_last = balance_a.checked_mul(balance_b).ok_or(PairError::Overflow)?;
 
         state.block_timestamp_last = env.ledger().timestamp();
 
@@ -528,8 +526,6 @@ impl Pair {
         let mut updated_state = post_swap_state;
         updated_state.reserve_a = new_reserve_a;
         updated_state.reserve_b = new_reserve_b;
-        updated_state.k_last =
-            new_reserve_a.checked_mul(new_reserve_b).ok_or(PairError::Overflow)?;
         updated_state.block_timestamp_last = env.ledger().timestamp();
 
         set_pair_state(&env, &updated_state);
@@ -692,8 +688,6 @@ impl Pair {
 
         state.reserve_b = state.reserve_b.checked_sub(amount_b).ok_or(PairError::Overflow)?;
 
-        state.k_last = state.reserve_a.checked_mul(state.reserve_b).ok_or(PairError::Overflow)?;
-
         state.block_timestamp_last = env.ledger().timestamp();
 
         set_pair_state(&env, &state);
@@ -820,27 +814,16 @@ impl Pair {
             reserve_preferred_post_burn.checked_sub(swap_out).ok_or(PairError::Overflow)?;
         let reserve_unwanted_final = reserve_unwanted;
 
-        // K invariant check against post-burn baseline (swap leg must not violate K)
-        let k_before = reserve_preferred_post_burn
-            .checked_mul(reserve_unwanted_post_burn)
-            .ok_or(PairError::Overflow)?
-            .checked_mul(100_000_000)
-            .ok_or(PairError::Overflow)?;
-
-        let balance_preferred_adj = reserve_preferred_final
-            .checked_mul(math::BPS_DENOMINATOR)
-            .ok_or(PairError::Overflow)?;
-
-        let balance_unwanted_adj = reserve_unwanted_final
-            .checked_mul(math::BPS_DENOMINATOR)
-            .ok_or(PairError::Overflow)?
-            .checked_sub(share_unwanted.checked_mul(fee_bps).ok_or(PairError::Overflow)?)
-            .ok_or(PairError::Overflow)?;
-
-        let k_after =
-            balance_preferred_adj.checked_mul(balance_unwanted_adj).ok_or(PairError::Overflow)?;
-
-        if k_after < k_before {
+        // K invariant check against post-burn baseline (swap leg must not violate K).
+        if !math::k_holds(
+            reserve_preferred_final,
+            reserve_unwanted_final,
+            0,
+            share_unwanted,
+            reserve_preferred_post_burn,
+            reserve_unwanted_post_burn,
+            fee_bps as u32,
+        )? {
             return Err(PairError::InvalidK);
         }
 
@@ -855,7 +838,6 @@ impl Pair {
             state.reserve_b = reserve_preferred_final;
         }
 
-        state.k_last = state.reserve_a.checked_mul(state.reserve_b).ok_or(PairError::Overflow)?;
         state.block_timestamp_last = env.ledger().timestamp();
 
         set_pair_state(&env, &state);
@@ -1030,8 +1012,6 @@ impl Pair {
         state.reserve_a = balance_a;
         state.reserve_b = balance_b;
         state.block_timestamp_last = env.ledger().timestamp();
-        state.k_last = balance_a.checked_mul(balance_b).ok_or(PairError::Overflow)?;
-
         set_pair_state(&env, &state);
         Self::extend_instance_ttl(&env);
 
@@ -1084,7 +1064,9 @@ impl Pair {
         let fee_bps = match FactoryClient::new(env, &pair.factory)
             .try_get_pair_fee_override(&contract_address)
         {
-            Ok(Ok(Some(override_bps))) if override_bps > 0 => override_bps,
+            Ok(Ok(Some(override_bps))) if override_bps > 0 && override_bps < 10_000 => {
+                override_bps
+            }
             _ => dynamic_fee_bps,
         };
 
@@ -1112,30 +1094,15 @@ impl Pair {
             return Err(PairError::InsufficientInputAmount);
         }
 
-        let fee = fee_bps as i128;
-
-        let balance_a_adj = balance_a
-            .checked_mul(math::BPS_DENOMINATOR)
-            .ok_or(PairError::Overflow)?
-            .checked_sub(amount_a_in * fee)
-            .ok_or(PairError::Overflow)?;
-
-        let balance_b_adj = balance_b
-            .checked_mul(math::BPS_DENOMINATOR)
-            .ok_or(PairError::Overflow)?
-            .checked_sub(amount_b_in * fee)
-            .ok_or(PairError::Overflow)?;
-
-        let k_before = pair
-            .reserve_a
-            .checked_mul(pair.reserve_b)
-            .ok_or(PairError::Overflow)?
-            .checked_mul(100_000_000)
-            .ok_or(PairError::Overflow)?;
-
-        let k_after = balance_a_adj.checked_mul(balance_b_adj).ok_or(PairError::Overflow)?;
-
-        if k_after < k_before {
+        if !math::k_holds(
+            balance_a,
+            balance_b,
+            amount_a_in,
+            amount_b_in,
+            pair.reserve_a,
+            pair.reserve_b,
+            fee_bps,
+        )? {
             return Err(PairError::InvalidK);
         }
 
@@ -1209,7 +1176,6 @@ impl Pair {
 
         pair.reserve_a = balance_a.checked_sub(protocol_fee_a).ok_or(PairError::Overflow)?;
         pair.reserve_b = balance_b.checked_sub(protocol_fee_b).ok_or(PairError::Overflow)?;
-        pair.k_last = pair.reserve_a.checked_mul(pair.reserve_b).ok_or(PairError::Overflow)?;
 
         pair.block_timestamp_last = env.ledger().timestamp();
 
