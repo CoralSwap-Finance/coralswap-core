@@ -7,9 +7,11 @@ use soroban_sdk::Env;
 mod factory_tests {
     use super::*;
     use crate::errors::FactoryError;
+    use crate::storage;
     use crate::{Factory, FactoryClient, PairClient};
     use coralswap_shared::auth_args;
     use coralswap_shared::test_support as auth;
+    use soroban_sdk::xdr::ToXdr;
     use soroban_sdk::{
         symbol_short, testutils::Address as _, testutils::Events, Address, Bytes, BytesN, IntoVal,
         TryFromVal, Val, Vec,
@@ -64,7 +66,7 @@ mod factory_tests {
         let signer_1 = Address::generate(&env);
         let signer_2 = Address::generate(&env);
         let signer_3 = Address::generate(&env);
-        let fee_to_setter = Address::generate(&env);
+        let fee_to_setter = signer_1.clone();
 
         // Upload real WASM so deployer().deploy() produces working contracts.
         let pair_wasm = load_wasm("coralswap_pair.wasm");
@@ -1065,8 +1067,9 @@ mod factory_tests {
     /// be removed and the pair must fall back to its dynamic fee.
     #[test]
     fn test_set_pair_fee_zero_clears_override_instead_of_zeroing_fees() {
-        let (env, client, fee_to_setter) = setup_factory_for_pair_fee_tests();
+        let (env, client, fee_to_setter, factory_address) = setup_factory_for_pair_fee_tests();
         let pair = Address::generate(&env);
+        mark_test_pair(&env, &factory_address, &pair);
 
         client.set_pair_fee(&fee_to_setter, &pair, &40u32);
         assert_eq!(client.get_pair_fee_override(&pair), Some(40u32));
@@ -1083,8 +1086,9 @@ mod factory_tests {
     /// previous rate and a `new_fee_bps` of 0.
     #[test]
     fn test_set_pair_fee_clear_emits_event_with_old_rate() {
-        let (env, client, fee_to_setter) = setup_factory_for_pair_fee_tests();
+        let (env, client, fee_to_setter, factory_address) = setup_factory_for_pair_fee_tests();
         let pair = Address::generate(&env);
+        mark_test_pair(&env, &factory_address, &pair);
 
         client.set_pair_fee(&fee_to_setter, &pair, &40u32);
         env.events().all();
@@ -1102,8 +1106,9 @@ mod factory_tests {
     /// Clearing a pair that has no override is a harmless no-op, not an error.
     #[test]
     fn test_set_pair_fee_clearing_absent_override_is_noop() {
-        let (env, client, fee_to_setter) = setup_factory_for_pair_fee_tests();
+        let (env, client, fee_to_setter, factory_address) = setup_factory_for_pair_fee_tests();
         let pair = Address::generate(&env);
+        mark_test_pair(&env, &factory_address, &pair);
 
         assert!(client.try_set_pair_fee(&fee_to_setter, &pair, &0u32).is_ok());
         assert_eq!(client.get_pair_fee_override(&pair), None);
@@ -1112,9 +1117,11 @@ mod factory_tests {
     /// An override must not be able to bleed into a sibling pair when cleared.
     #[test]
     fn test_set_pair_fee_clear_is_scoped_to_one_pair() {
-        let (env, client, fee_to_setter) = setup_factory_for_pair_fee_tests();
+        let (env, client, fee_to_setter, factory_address) = setup_factory_for_pair_fee_tests();
         let a = Address::generate(&env);
         let b = Address::generate(&env);
+        mark_test_pair(&env, &factory_address, &a);
+        mark_test_pair(&env, &factory_address, &b);
 
         client.set_pair_fee(&fee_to_setter, &a, &40u32);
         client.set_pair_fee(&fee_to_setter, &b, &10u32);
@@ -1126,13 +1133,9 @@ mod factory_tests {
 
     // ── Issue #132: set_pair_fee per-pair fee override ──────────────────────
 
-    /// Sets up a fresh factory WITHOUT uploading pair / lp_token WASM. The
-    /// pair-fee tests don't need real pair contracts — they only exercise
-    /// `set_pair_fee` / `get_pair_fee_override` which take an arbitrary
-    /// `Address` argument. This sidesteps the unrelated `reference-types`
-    /// host/contract incompatibility that breaks `load_wasm` in this
-    /// test environment.
-    fn setup_factory_for_pair_fee_tests<'a>() -> (Env, FactoryClient<'a>, Address) {
+    /// Sets up a fresh factory without pair WASM. Tests explicitly mark their
+    /// synthetic pair addresses in storage, isolating fee behavior from deploys.
+    fn setup_factory_for_pair_fee_tests<'a>() -> (Env, FactoryClient<'a>, Address, Address) {
         let env = Env::default();
         // BLANKET MOCK (issue #314): factory deployment and fee arithmetic, not authorization.
         // Guards are covered by the per-contract `auth_matrix` module.
@@ -1146,7 +1149,11 @@ mod factory_tests {
         let dummy_lp_wasm = env.deployer().upload_contract_wasm(Bytes::new(&env));
         let signers = Vec::from_array(
             &env,
-            [Address::generate(&env), Address::generate(&env), Address::generate(&env)],
+            [
+                fee_to_setter.clone(),
+                Address::generate(&env),
+                Address::generate(&env),
+            ],
         );
         client.initialize(
             &signers,
@@ -1156,13 +1163,25 @@ mod factory_tests {
             &fee_to_setter,
         );
 
-        (env, client, fee_to_setter)
+        (env, client, fee_to_setter, factory_address)
+    }
+
+    fn mark_test_pair(env: &Env, factory: &Address, pair: &Address) {
+        env.as_contract(factory, || storage::set_is_pair(env, pair, true));
+    }
+
+    fn view_cost<R>(env: &Env, call: impl FnOnce() -> R) -> impl PartialEq + std::fmt::Debug {
+        env.cost_estimate().budget().reset_unlimited();
+        let _ = call();
+        let resources = env.cost_estimate().resources();
+        (resources.instructions, resources.disk_read_bytes, resources.memory_read_entries)
     }
 
     #[test]
     fn test_set_pair_fee_admin_succeeds_and_is_readable() {
-        let (env, client, fee_to_setter) = setup_factory_for_pair_fee_tests();
+        let (env, client, fee_to_setter, factory_address) = setup_factory_for_pair_fee_tests();
         let pair = Address::generate(&env);
+        mark_test_pair(&env, &factory_address, &pair);
 
         // Initially no override is set.
         assert_eq!(client.get_pair_fee_override(&pair), None);
@@ -1174,8 +1193,21 @@ mod factory_tests {
     }
 
     #[test]
+    fn test_set_pair_fee_rejects_non_pair_address() {
+        let (env, client, fee_to_setter, _) = setup_factory_for_pair_fee_tests();
+        let non_pair = Address::generate(&env);
+
+        assert_eq!(
+            client.try_set_pair_fee(&fee_to_setter, &non_pair, &5u32),
+            Err(Ok(FactoryError::PairNotFound))
+        );
+        assert_eq!(client.get_pair_fee_override(&non_pair), None);
+        assert!(env.events().all().events().is_empty());
+    }
+
+    #[test]
     fn test_set_pair_fee_unauthorized_caller_reverts() {
-        let (env, client, _setter) = setup_factory_for_pair_fee_tests();
+        let (env, client, _setter, _) = setup_factory_for_pair_fee_tests();
         let pair = Address::generate(&env);
         let rando = Address::generate(&env);
 
@@ -1189,8 +1221,9 @@ mod factory_tests {
 
     #[test]
     fn test_set_pair_fee_above_cap_reverts_with_fee_too_high() {
-        let (env, client, fee_to_setter) = setup_factory_for_pair_fee_tests();
+        let (env, client, fee_to_setter, factory_address) = setup_factory_for_pair_fee_tests();
         let pair = Address::generate(&env);
+        mark_test_pair(&env, &factory_address, &pair);
 
         // 101 bps exceeds the 1% (100 bps) cap.
         let result = client.try_set_pair_fee(&fee_to_setter, &pair, &101u32);
@@ -1206,30 +1239,34 @@ mod factory_tests {
 
     #[test]
     fn test_set_pair_fee_boundary_values_are_accepted() {
-        let (env, client, fee_to_setter) = setup_factory_for_pair_fee_tests();
+        let (env, client, fee_to_setter, factory_address) = setup_factory_for_pair_fee_tests();
 
         // fee_bps = 0 is the documented way for governance to "clear" the
         // override (issue #311): it must not be persisted as a zero rate,
         // because a stored 0 reads back as "charge nothing".
         let pair_zero = Address::generate(&env);
+        mark_test_pair(&env, &factory_address, &pair_zero);
         client.set_pair_fee(&fee_to_setter, &pair_zero, &0u32);
         assert_eq!(client.get_pair_fee_override(&pair_zero), None);
 
         // fee_bps = 1 is the lowest rate actually stored.
         let pair_one = Address::generate(&env);
+        mark_test_pair(&env, &factory_address, &pair_one);
         client.set_pair_fee(&fee_to_setter, &pair_one, &1u32);
         assert_eq!(client.get_pair_fee_override(&pair_one), Some(1u32));
 
         // fee_bps = 100 is the documented maximum.
         let pair_max = Address::generate(&env);
+        mark_test_pair(&env, &factory_address, &pair_max);
         client.set_pair_fee(&fee_to_setter, &pair_max, &100u32);
         assert_eq!(client.get_pair_fee_override(&pair_max), Some(100u32));
     }
 
     #[test]
     fn test_set_pair_fee_overwrites_previous_override() {
-        let (env, client, fee_to_setter) = setup_factory_for_pair_fee_tests();
+        let (env, client, fee_to_setter, factory_address) = setup_factory_for_pair_fee_tests();
         let pair = Address::generate(&env);
+        mark_test_pair(&env, &factory_address, &pair);
 
         // Install a 30 bps override, then lower it to 5 bps.
         client.set_pair_fee(&fee_to_setter, &pair, &30u32);
@@ -1245,8 +1282,9 @@ mod factory_tests {
 
     #[test]
     fn test_set_pair_fee_emits_pair_fee_override_event() {
-        let (env, client, fee_to_setter) = setup_factory_for_pair_fee_tests();
+        let (env, client, fee_to_setter, factory_address) = setup_factory_for_pair_fee_tests();
         let pair = Address::generate(&env);
+        mark_test_pair(&env, &factory_address, &pair);
 
         // Initial override: 0 (no override stored yet).
         client.set_pair_fee(&fee_to_setter, &pair, &5u32);
@@ -1426,6 +1464,70 @@ mod factory_tests {
         // Sanity check: cost should be non-zero and reasonable
         assert!(cpu_used > 0, "create_pair must consume non-zero CPU");
         assert!(cpu_used < 100_000_000, "create_pair baseline exceeds per-tx limit (100M)");
+    }
+
+    #[test]
+    fn test_pair_growth_keeps_instance_and_swap_path_read_cost_constant() {
+        let (env, client, token_a, token_b, factory_address, fee_to_setter, _) = setup_env();
+        let first_pair = client.create_pair(&token_a, &token_b);
+        client.set_pair_fee(&fee_to_setter, &first_pair, &5u32);
+
+        let fee_to_at_one = view_cost(&env, || client.get_fee_to());
+        let override_at_one =
+            view_cost(&env, || client.get_pair_fee_override(&first_pair));
+        let instance_config_size_at_one = env.as_contract(&factory_address, || {
+            storage::get_factory_storage(&env).unwrap().to_xdr(&env).len()
+        });
+
+        for _ in 1..200 {
+            let token_0 = Address::generate(&env);
+            let token_1 = Address::generate(&env);
+            client.create_pair(&token_0, &token_1);
+        }
+
+        assert_eq!(client.total_pairs(), 200);
+        assert_eq!(client.get_pair_count(), 200);
+        assert_eq!(client.get_all_pairs(&199, &1).len(), 1);
+
+        let instance_config_size_at_two_hundred = env.as_contract(&factory_address, || {
+            storage::get_factory_storage(&env).unwrap().to_xdr(&env).len()
+        });
+        assert_eq!(instance_config_size_at_one, instance_config_size_at_two_hundred);
+
+        let (token_0, token_1) =
+            if token_a < token_b { (token_a.clone(), token_b.clone()) } else { (token_b.clone(), token_a.clone()) };
+        let lp_token = PairClient::new(&env, &first_pair).lp_token();
+        env.as_contract(&factory_address, || {
+            let pair_key = storage::DataKey::Pair(token_0, token_1);
+            assert!(!env.storage().instance().has(&pair_key));
+            assert!(env.storage().persistent().has(&pair_key));
+            assert!(!env.storage().instance().has(&storage::DataKey::PairAt(0)));
+            assert!(env.storage().persistent().has(&storage::DataKey::PairAt(0)));
+            let is_pair_key = storage::DataKey::IsPair(first_pair.clone());
+            assert!(!env.storage().instance().has(&is_pair_key));
+            assert!(env.storage().persistent().has(&is_pair_key));
+            let lp_token_key = storage::DataKey::IsLpToken(lp_token);
+            assert!(!env.storage().instance().has(&lp_token_key));
+            assert!(env.storage().persistent().has(&lp_token_key));
+            let fee_override_key = storage::DataKey::PairFeeOverride(first_pair.clone());
+            assert!(!env.storage().instance().has(&fee_override_key));
+            assert!(env.storage().persistent().has(&fee_override_key));
+        });
+
+        let fee_to_at_two_hundred = view_cost(&env, || client.get_fee_to());
+        let override_at_two_hundred =
+            view_cost(&env, || client.get_pair_fee_override(&first_pair));
+
+        assert_eq!(
+            fee_to_at_one,
+            fee_to_at_two_hundred,
+            "Factory instance read CPU, disk bytes, and memory entries must not scale with pair count"
+        );
+        assert_eq!(
+            override_at_one,
+            override_at_two_hundred,
+            "the per-pair override lookup cost must not scale with other pairs"
+        );
     }
 
     // ── Issue #391: is_pair view tests ─────────────────────────────────────

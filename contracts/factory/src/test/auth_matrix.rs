@@ -31,7 +31,7 @@ use coralswap_shared::test_support as auth;
 use soroban_sdk::testutils::Address as _;
 use soroban_sdk::{Address, BytesN, Env, Vec};
 
-use crate::{Factory, FactoryClient};
+use crate::{storage, Factory, FactoryClient};
 
 struct Ctx {
     env: Env,
@@ -55,7 +55,7 @@ impl Ctx {
 
         let factory_id = env.register(Factory, ());
         let setter = Address::generate(&env);
-        let signers = Vec::from_array(&env, [Address::generate(&env)]);
+        let signers = Vec::from_array(&env, [setter.clone()]);
         let empty_wasm = BytesN::from_array(&env, &[0u8; 32]);
         let stranger = Address::generate(&env);
         let pair = Address::generate(&env);
@@ -64,6 +64,7 @@ impl Ctx {
 
         let factory = FactoryClient::new(&env, &factory_id);
         factory.initialize(&signers, &empty_wasm, &empty_wasm, &empty_wasm, &setter);
+        env.as_contract(&factory_id, || storage::set_is_pair(&env, &pair, true));
 
         Self { env, factory, factory_id, setter, stranger, pair, token, recipient }
     }

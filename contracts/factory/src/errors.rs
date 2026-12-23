@@ -41,4 +41,6 @@ pub enum FactoryError {
     ProposalNotSucceeded = 24,
     /// The cross-contract execution of a queued proposal's payload failed.
     ProposalExecutionFailed = 25,
+    /// An indexed pair entry is missing from persistent storage.
+    PairIndexMissing = 26,
 }

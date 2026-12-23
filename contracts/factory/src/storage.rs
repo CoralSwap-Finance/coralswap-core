@@ -4,6 +4,8 @@ use soroban_sdk::{contracttype, Address, BytesN, Env, Symbol, Val, Vec};
 use coralswap_shared::{
     FACTORY_INSTANCE_BUMP_AMOUNT as INSTANCE_BUMP_AMOUNT,
     FACTORY_INSTANCE_THRESHOLD as INSTANCE_LIFETIME_THRESHOLD,
+    FACTORY_PERSISTENT_EXTEND_TO as PERSISTENT_EXTEND_TO,
+    FACTORY_PERSISTENT_THRESHOLD as PERSISTENT_THRESHOLD,
 };
 
 #[contracttype]
@@ -27,11 +29,11 @@ pub enum DataKey {
     Factory,
     Pair(Address, Address),
     PendingUpgrade,
-    PairList,
+    PairAt(u32),
     /// Per-pair fee override (see `Factory::set_pair_fee`, issue #132).
     /// Stored as `u32` basis points; absence means "use the pair's dynamic fee".
     PairFeeOverride(Address),
-    /// Dedicated pair counter kept in strict lockstep with `PairList`.
+    /// Dedicated pair counter kept in strict lockstep with `PairAt`.
     /// A single `u32` read is significantly cheaper than deserialising the
     /// full `FactoryStorage` blob just to obtain the count.
     TotalPairs,
@@ -48,27 +50,41 @@ pub enum DataKey {
 }
 
 pub fn is_pair_frozen(env: &Env, pair: &Address) -> bool {
-    env.storage().instance().get(&DataKey::PairFrozen(pair.clone())).unwrap_or(false)
+    let key = DataKey::PairFrozen(pair.clone());
+    let frozen = env.storage().persistent().get(&key).unwrap_or(false);
+    if frozen {
+        extend_persistent_ttl(env, &key);
+    }
+    frozen
 }
 
 pub fn set_pair_frozen(env: &Env, pair: &Address, frozen: bool) {
+    let key = DataKey::PairFrozen(pair.clone());
     if frozen {
-        env.storage().instance().set(&DataKey::PairFrozen(pair.clone()), &true);
+        env.storage().persistent().set(&key, &true);
+        extend_persistent_ttl(env, &key);
     } else {
-        env.storage().instance().remove(&DataKey::PairFrozen(pair.clone()));
+        env.storage().persistent().remove(&key);
     }
 }
 
-pub fn get_pair_list(env: &Env) -> Vec<Address> {
-    env.storage().instance().get(&DataKey::PairList).unwrap_or(Vec::new(env))
+pub fn get_pair_at(env: &Env, index: u32) -> Option<Address> {
+    let key = DataKey::PairAt(index);
+    let pair = env.storage().persistent().get(&key);
+    if pair.is_some() {
+        extend_persistent_ttl(env, &key);
+    }
+    pair
 }
 
-pub fn set_pair_list(env: &Env, list: &Vec<Address>) {
-    env.storage().instance().set(&DataKey::PairList, list);
+pub fn set_pair_at(env: &Env, index: u32, pair: &Address) {
+    let key = DataKey::PairAt(index);
+    env.storage().persistent().set(&key, pair);
+    extend_persistent_ttl(env, &key);
 }
 
 // ---------------------------------------------------------------------------
-// Total-pairs counter (kept in strict lockstep with PairList)
+// Total-pairs counter (kept in strict lockstep with PairAt)
 // ---------------------------------------------------------------------------
 
 /// Returns the cached total-pairs counter. Returns `0` before any pair is
@@ -78,7 +94,7 @@ pub fn get_total_pairs(env: &Env) -> u32 {
 }
 
 /// Persists the total-pairs counter. Must only be called immediately after
-/// pushing to `PairList` so the two values remain in lockstep.
+/// writing the corresponding `PairAt` entry.
 pub fn set_total_pairs(env: &Env, count: u32) {
     env.storage().instance().set(&DataKey::TotalPairs, &count);
 }
@@ -112,12 +128,17 @@ pub fn set_factory_storage(env: &Env, storage: &FactoryStorage) {
 
 pub fn get_pair(env: &Env, token_a: Address, token_b: Address) -> Option<Address> {
     let key = DataKey::Pair(token_a, token_b);
-    env.storage().instance().get(&key)
+    let pair = env.storage().persistent().get(&key);
+    if pair.is_some() {
+        extend_persistent_ttl(env, &key);
+    }
+    pair
 }
 
 pub fn set_pair(env: &Env, token_a: Address, token_b: Address, pair: Address) {
     let key = DataKey::Pair(token_a, token_b);
-    env.storage().instance().set(&key, &pair);
+    env.storage().persistent().set(&key, &pair);
+    extend_persistent_ttl(env, &key);
 }
 
 pub fn has_factory_storage(env: &Env) -> bool {
@@ -131,50 +152,59 @@ pub fn has_factory_storage(env: &Env) -> bool {
 /// Returns the per-pair fee override in basis points, or `None` if no override
 /// has been set for `pair`.
 pub fn get_pair_fee_override(env: &Env, pair: &Address) -> Option<u32> {
-    env.storage().instance().get(&DataKey::PairFeeOverride(pair.clone()))
+    let key = DataKey::PairFeeOverride(pair.clone());
+    let fee = env.storage().persistent().get(&key);
+    if fee.is_some() {
+        extend_persistent_ttl(env, &key);
+    }
+    fee
 }
 
 /// Stores the per-pair fee override in basis points. Callers are responsible
 /// for validating that `fee_bps <= 100` (enforced by `Factory::set_pair_fee`).
 pub fn set_pair_fee_override(env: &Env, pair: &Address, fee_bps: u32) {
-    env.storage().instance().set(&DataKey::PairFeeOverride(pair.clone()), &fee_bps);
+    let key = DataKey::PairFeeOverride(pair.clone());
+    env.storage().persistent().set(&key, &fee_bps);
+    extend_persistent_ttl(env, &key);
 }
 
 /// Returns true if the address is a pair created by this factory.
 pub fn is_pair(env: &Env, pair: &Address) -> bool {
-    if env.storage().instance().has(&DataKey::IsPair(pair.clone())) {
-        return env.storage().instance().get(&DataKey::IsPair(pair.clone())).unwrap_or(false);
+    let key = DataKey::IsPair(pair.clone());
+    let is_pair = env.storage().persistent().get(&key).unwrap_or(false);
+    if is_pair {
+        extend_persistent_ttl(env, &key);
     }
-    // Fallback: check pair_list for backwards compatibility or tests
-    let pair_list = get_pair_list(env);
-    for i in 0..pair_list.len() {
-        if pair_list.get(i).unwrap() == *pair {
-            return true;
-        }
-    }
-    false
+    is_pair
 }
 
 /// Sets the pair membership flag for an address.
 pub fn set_is_pair(env: &Env, pair: &Address, is_pair: bool) {
     let key = DataKey::IsPair(pair.clone());
     if is_pair {
-        env.storage().instance().set(&key, &true);
+        env.storage().persistent().set(&key, &true);
+        extend_persistent_ttl(env, &key);
     } else {
-        env.storage().instance().remove(&key);
+        env.storage().persistent().remove(&key);
     }
 }
 
 pub fn is_lp_token(env: &Env, token: &Address) -> bool {
-    env.storage().instance().get(&DataKey::IsLpToken(token.clone())).unwrap_or(false)
+    let key = DataKey::IsLpToken(token.clone());
+    let is_lp_token = env.storage().persistent().get(&key).unwrap_or(false);
+    if is_lp_token {
+        extend_persistent_ttl(env, &key);
+    }
+    is_lp_token
 }
 
 pub fn set_is_lp_token(env: &Env, token: &Address, is_lp_token: bool) {
     let key = DataKey::IsLpToken(token.clone());
     if is_lp_token {
-        env.storage().instance().set(&key, &true);
+        env.storage().persistent().set(&key, &true);
+        extend_persistent_ttl(env, &key);
     } else {
-        env.storage().instance().remove(&key);
+        env.storage().persistent().remove(&key);
     }
 }
 
@@ -186,7 +216,11 @@ pub fn set_is_lp_token(env: &Env, token: &Address, is_lp_token: bool) {
 /// governance call silently zero a pair's fees (issue #311). `None` is the
 /// single encoding for "no override".
 pub fn remove_pair_fee_override(env: &Env, pair: &Address) {
-    env.storage().instance().remove(&DataKey::PairFeeOverride(pair.clone()));
+    env.storage().persistent().remove(&DataKey::PairFeeOverride(pair.clone()));
+}
+
+fn extend_persistent_ttl(env: &Env, key: &DataKey) {
+    env.storage().persistent().extend_ttl(key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
 }
 
 /// Extend instance storage TTL to keep contract alive.
