@@ -611,6 +611,115 @@ mod factory_tests {
         assert!(!client.is_pair_frozen(&pair_addr));
     }
 
+    // ---------- Pair fee parameters (issue #327) ----------
+
+    #[soroban_sdk::contractclient(name = "PairFeeViewClient")]
+    #[allow(dead_code)]
+    trait PairFeeView {
+        fn get_current_fee_bps(env: Env) -> u32;
+    }
+
+    fn fee_update(baseline: u32) -> coralswap_shared::FeeParamsUpdate {
+        coralswap_shared::FeeParamsUpdate {
+            baseline_fee_bps: Some(baseline),
+            min_fee_bps: None,
+            max_fee_bps: None,
+            ramp_up_multiplier: None,
+            cooldown_divisor: None,
+        }
+    }
+
+    /// Like `setup_env`, but with the `fee_to_setter` registered as one of the
+    /// three signers, which `Factory::initialize` requires.
+    fn setup_governed_env<'a>() -> (Env, FactoryClient<'a>, Address, Address, Vec<Address>) {
+        let env = Env::default();
+        // BLANKET MOCK (issue #314): these tests are about quorum and the relay
+        // to the pair, not about signature checking.
+        env.mock_all_auths();
+        // Uploading and deploying the real WASMs exceeds the default budget.
+        env.cost_estimate().budget().reset_unlimited();
+
+        let client = FactoryClient::new(&env, &env.register(Factory, ()));
+        let signers = Vec::from_array(
+            &env,
+            [Address::generate(&env), Address::generate(&env), Address::generate(&env)],
+        );
+        let pair_wasm = load_wasm("coralswap_pair.wasm");
+        let lp_wasm = load_wasm("coralswap_lp_token.wasm");
+        let pair_hash = env.deployer().upload_contract_wasm(Bytes::from_slice(&env, &pair_wasm));
+        let lp_hash = env.deployer().upload_contract_wasm(Bytes::from_slice(&env, &lp_wasm));
+        client.initialize(&signers, &pair_hash, &pair_hash, &lp_hash, &signers.get(0).unwrap());
+
+        let pair = client.create_pair(&Address::generate(&env), &Address::generate(&env));
+        let pair_for_view = pair.clone();
+        (env, client, pair, pair_for_view, signers)
+    }
+
+    #[test]
+    fn test_set_pair_fee_params_with_a_quorum_updates_the_pair() {
+        let (env, client, pair, _, signers) = setup_governed_env();
+        let fee = PairFeeViewClient::new(&env, &pair);
+        assert_eq!(fee.get_current_fee_bps(), 30);
+
+        client.set_pair_fee_params(&signers, &pair, &fee_update(55));
+
+        // The view reflects the governance change immediately.
+        assert_eq!(fee.get_current_fee_bps(), 55);
+    }
+
+    #[test]
+    fn test_set_pair_fee_params_needs_the_quorum_not_a_single_signer() {
+        let (env, client, pair, _, signers) = setup_governed_env();
+        let fee = PairFeeViewClient::new(&env, &pair);
+
+        // One of three signers is below the strict-majority quorum. This is the
+        // `fee_to_setter` itself: the single-key fast path that exists for
+        // `freeze_pair` does not apply to fee governance.
+        let setter_alone = Vec::from_array(&env, [signers.get(0).unwrap()]);
+        assert_eq!(
+            client.try_set_pair_fee_params(&setter_alone, &pair, &fee_update(55)),
+            Err(Ok(FactoryError::InsufficientSignatures))
+        );
+        // A stranger is rejected, even padded up to a quorum-sized list.
+        let padded = Vec::from_array(
+            &env,
+            [signers.get(0).unwrap(), Address::generate(&env), Address::generate(&env)],
+        );
+        assert_eq!(
+            client.try_set_pair_fee_params(&padded, &pair, &fee_update(55)),
+            Err(Ok(FactoryError::Unauthorized))
+        );
+        let duplicated = Vec::from_array(&env, [signers.get(0).unwrap(), signers.get(0).unwrap()]);
+        assert_eq!(
+            client.try_set_pair_fee_params(&duplicated, &pair, &fee_update(55)),
+            Err(Ok(FactoryError::DuplicateSigner))
+        );
+        assert_eq!(fee.get_current_fee_bps(), 30, "no rejected call may change the fee");
+    }
+
+    #[test]
+    fn test_set_pair_fee_params_rejects_a_pair_this_factory_did_not_create() {
+        let (env, client, _, _, signers) = setup_governed_env();
+        let foreign = Address::generate(&env);
+        assert_eq!(
+            client.try_set_pair_fee_params(&signers, &foreign, &fee_update(55)),
+            Err(Ok(FactoryError::PairNotFound))
+        );
+    }
+
+    #[test]
+    fn test_set_pair_fee_params_surfaces_a_pair_side_validation_failure() {
+        let (env, client, pair, _, signers) = setup_governed_env();
+        let fee = PairFeeViewClient::new(&env, &pair);
+
+        // baseline above the pair's max (100) is refused by the pair.
+        assert_eq!(
+            client.try_set_pair_fee_params(&signers, &pair, &fee_update(101)),
+            Err(Ok(FactoryError::PairFeeParamsRejected))
+        );
+        assert_eq!(fee.get_current_fee_bps(), 30);
+    }
+
     /// The fast path is bound to the `fee_to_setter`: installing only that
     /// address's authorization is enough for a freeze, which is what makes it
     /// a single-signer incident lever.

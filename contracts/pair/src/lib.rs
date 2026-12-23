@@ -30,9 +30,10 @@ use errors::PairError;
 use events::PairEvents;
 use factory_client::FactoryClient;
 use math::MINIMUM_LIQUIDITY;
+use coralswap_shared::FeeParamsUpdate;
 use soroban_sdk::{
-    contract, contractclient, contracterror, contractimpl, contracttype, token::TokenClient,
-    Address, Bytes, Env, Symbol,
+    contract, contractclient, contracterror, contractimpl, contracttype, symbol_short,
+    token::TokenClient, Address, Bytes, Env, Symbol,
 };
 use storage::{
     get_fee_state, get_frozen, get_lp_token_paused, get_pair_state, get_pending_lp,
@@ -126,6 +127,10 @@ fn ensure_not_frozen(env: &Env) -> Result<(), PairError> {
     }
     Ok(())
 }
+
+/// Highest value any dynamic-fee bound may take: 100% in basis points
+/// (issue #327).
+const MAX_FEE_BPS: u32 = 10_000;
 
 /// Version of the fee model reported by `Pair::get_fee_state`.
 ///
@@ -1335,6 +1340,92 @@ impl Pair {
 
         // Emit event for off-chain indexing.
         PairEvents::stale_threshold_updated(&env, new_threshold);
+
+        Ok(())
+    }
+
+    /// Updates the dynamic-fee parameters of this pair (issue #327).
+    ///
+    /// Each `Some` field of `update` replaces the stored value; `None` fields
+    /// are left alone. The *resulting* parameters are validated as a set, so
+    /// several fields can be changed together.
+    ///
+    /// # Authorization
+    /// The pair's factory. Reach it through `Factory::set_pair_fee_params`,
+    /// which requires the factory multisig quorum.
+    ///
+    /// # Validation
+    /// - the update must change at least one field
+    /// - `min_fee_bps <= baseline_fee_bps <= max_fee_bps <= 10_000`
+    /// - `cooldown_divisor >= 1`
+    ///
+    /// # Effect
+    /// Takes effect immediately for the next fee computation; `get_fee_state`
+    /// reports the new bounds. The volatility accumulator is not reset, the
+    /// fee is clamped to the new bounds on read.
+    ///
+    /// # Events
+    /// One `fee_param` event per parameter that actually changed, carrying the
+    /// old and new value.
+    ///
+    /// # Errors
+    /// | Error             | Condition                                      |
+    /// |-------------------|------------------------------------------------|
+    /// | `NotInitialized`  | Pair storage absent                            |
+    /// | `InvalidFeeParams`| empty update, or the resulting set is invalid  |
+    pub fn set_fee_params(env: Env, update: FeeParamsUpdate) -> Result<(), PairError> {
+        let pair = get_pair_state(&env).ok_or(PairError::NotInitialized)?;
+        let mut fee_state = get_fee_state(&env).ok_or(PairError::NotInitialized)?;
+
+        pair.factory.require_auth();
+
+        let old = fee_state.clone();
+        if let Some(v) = update.baseline_fee_bps {
+            fee_state.baseline_fee_bps = v;
+        }
+        if let Some(v) = update.min_fee_bps {
+            fee_state.min_fee_bps = v;
+        }
+        if let Some(v) = update.max_fee_bps {
+            fee_state.max_fee_bps = v;
+        }
+        if let Some(v) = update.ramp_up_multiplier {
+            fee_state.ramp_up_multiplier = v;
+        }
+        if let Some(v) = update.cooldown_divisor {
+            fee_state.cooldown_divisor = v;
+        }
+
+        let changes = [
+            (symbol_short!("baseline"), old.baseline_fee_bps, fee_state.baseline_fee_bps),
+            (symbol_short!("min"), old.min_fee_bps, fee_state.min_fee_bps),
+            (symbol_short!("max"), old.max_fee_bps, fee_state.max_fee_bps),
+            (symbol_short!("ramp_up"), old.ramp_up_multiplier, fee_state.ramp_up_multiplier),
+            (symbol_short!("cooldown"), old.cooldown_divisor, fee_state.cooldown_divisor),
+        ];
+        // An update that supplies nothing is almost certainly a caller bug.
+        let supplied = update.baseline_fee_bps.is_some()
+            || update.min_fee_bps.is_some()
+            || update.max_fee_bps.is_some()
+            || update.ramp_up_multiplier.is_some()
+            || update.cooldown_divisor.is_some();
+        if !supplied
+            || fee_state.max_fee_bps > MAX_FEE_BPS
+            || fee_state.min_fee_bps > fee_state.baseline_fee_bps
+            || fee_state.baseline_fee_bps > fee_state.max_fee_bps
+            || fee_state.cooldown_divisor == 0
+        {
+            return Err(PairError::InvalidFeeParams);
+        }
+
+        set_fee_state(&env, &fee_state);
+        Self::extend_instance_ttl(&env);
+
+        for (name, was, now) in changes {
+            if was != now {
+                PairEvents::fee_param_updated(&env, name, was, now);
+            }
+        }
 
         Ok(())
     }
