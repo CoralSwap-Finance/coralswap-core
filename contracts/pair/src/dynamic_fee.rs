@@ -1,8 +1,3 @@
-use crate::errors::PairError;
-use crate::fee_decay::apply_time_decay;
-use crate::storage::FeeState;
-use soroban_sdk::Env;
-
 //! # Dynamic fee ramp / cooldown semantics
 //!
 //! The pair charges a volatility-scaled fee in basis points:
@@ -31,6 +26,11 @@ use soroban_sdk::Env;
 //! `compute_fee_bps` always clamps to `[min_fee_bps, max_fee_bps]`, so the fee
 //! can never fall below `min_fee_bps` or exceed `max_fee_bps`. Zero volatility
 //! yields `baseline_fee_bps` (clamped to bounds).
+
+use crate::errors::PairError;
+use crate::fee_decay::apply_time_decay;
+use crate::storage::FeeState;
+use soroban_sdk::Env;
 
 /// Fixed-point scale factor (1e14) — must match `math::SCALE`.
 const SCALE: i128 = 100_000_000_000_000;

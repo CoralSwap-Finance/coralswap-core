@@ -205,7 +205,7 @@ fn test_version_returns_protocol_constant() {
 }
 
 #[test]
-fn test_get_ttl_returns_remaining_ledgers() {
+fn test_initialize_extends_instance_ttl() {
     use coralswap_shared::INSTANCE_TTL_EXTEND_TO;
 
     let env = Env::default();
@@ -222,5 +222,7 @@ fn test_get_ttl_returns_remaining_ledgers() {
     );
 
     // `initialize` bumps instance TTL to INSTANCE_TTL_EXTEND_TO (issue #214).
-    assert_eq!(pair_client.get_ttl(), INSTANCE_TTL_EXTEND_TO);
+    use soroban_sdk::testutils::storage::Instance as _;
+    let ttl = env.as_contract(&contract_id, || env.storage().instance().get_ttl());
+    assert_eq!(ttl, INSTANCE_TTL_EXTEND_TO);
 }
