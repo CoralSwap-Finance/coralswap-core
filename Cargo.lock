@@ -394,6 +394,7 @@ dependencies = [
  "coralswap-mock-flash-receiver",
  "coralswap-shared",
  "ethnum",
+ "proptest",
  "soroban-sdk",
 ]
 

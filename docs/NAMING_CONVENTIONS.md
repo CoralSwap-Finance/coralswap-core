@@ -91,10 +91,10 @@ share the `_ss` suffix.
 
 ## Storage keys are not event symbols
 
-Storage-key symbols (e.g. the pair's `ProtocolFeeA` / `ProtocolFeeB`
-instance-storage keys) are deliberately excluded from this convention:
-renaming a storage key orphans existing on-chain state. Never "normalize" a
-storage-key symbol without a state migration.
+Storage-key symbols are deliberately excluded from this convention: renaming
+a storage key orphans existing on-chain state. Legacy pair `ProtocolFeeA` /
+`ProtocolFeeB` values are read only to migrate their collected totals into the
+typed `ProtocolFeeState`; new state uses `DataKey::ProtocolFeeState`.
 
 ## Enforcement
 

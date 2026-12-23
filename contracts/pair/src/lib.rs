@@ -32,12 +32,13 @@ use factory_client::FactoryClient;
 use math::MINIMUM_LIQUIDITY;
 use soroban_sdk::{
     contract, contractclient, contracterror, contractimpl, contracttype, token::TokenClient,
-    Address, Bytes, Env, Symbol,
+    Address, Bytes, Env,
 };
 use storage::{
     get_fee_state, get_frozen, get_lp_token_paused, get_pair_state, get_pending_lp,
-    get_pending_lp_total, set_fee_state, set_frozen, set_lp_token_paused, set_pair_state,
-    set_pending_lp, set_pending_lp_total, set_reentrancy_guard, FeeState, ReentrancyGuard,
+    get_pending_lp_total, get_protocol_fee_state, set_fee_state, set_frozen, set_lp_token_paused,
+    set_pair_state, set_pending_lp, set_pending_lp_total, set_protocol_fee_state,
+    set_reentrancy_guard, FeeState, ReentrancyGuard,
 };
 
 /// Error surface of the LP-token client declared above.
@@ -125,6 +126,36 @@ fn ensure_not_frozen(env: &Env) -> Result<(), PairError> {
         return Err(PairError::ContractFrozen);
     }
     Ok(())
+}
+
+pub(crate) fn get_protocol_fee_bps(env: &Env, factory: &Address) -> u32 {
+    match FactoryClient::new(env, factory).try_get_fee_to() {
+        Ok(Ok(Some(_))) => match FactoryClient::new(env, factory).try_get_fee_bps() {
+            Ok(Ok(bps)) => bps.min(10_000),
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+pub(crate) fn fee_share(
+    amount: i128,
+    numerator: i128,
+    denominator: i128,
+) -> Result<i128, PairError> {
+    if amount < 0 || numerator < 0 || numerator > denominator || denominator <= 0 {
+        return Err(PairError::Overflow);
+    }
+    let whole = amount / denominator;
+    let remainder = amount % denominator;
+    whole
+        .checked_mul(numerator)
+        .and_then(|value| {
+            remainder
+                .checked_mul(numerator)
+                .and_then(|fraction| value.checked_add(fraction / denominator))
+        })
+        .ok_or(PairError::Overflow)
 }
 
 /// Version of the fee model reported by `Pair::get_fee_state`.
@@ -254,8 +285,15 @@ impl Pair {
         // A paused LP token must not be able to accept deposits (issue #313).
         ensure_lp_token_not_paused(&env)?;
 
-        let balance_a = TokenClient::new(&env, &state.token_a).balance(&contract);
-        let balance_b = TokenClient::new(&env, &state.token_b).balance(&contract);
+        let protocol_fees = get_protocol_fee_state(&env);
+        let balance_a = TokenClient::new(&env, &state.token_a)
+            .balance(&contract)
+            .checked_sub(protocol_fees.fee_a)
+            .ok_or(PairError::Overflow)?;
+        let balance_b = TokenClient::new(&env, &state.token_b)
+            .balance(&contract)
+            .checked_sub(protocol_fees.fee_b)
+            .ok_or(PairError::Overflow)?;
 
         let amount_a = balance_a.checked_sub(state.reserve_a).ok_or(PairError::InvalidInput)?;
 
@@ -999,16 +1037,54 @@ impl Pair {
         env.storage().instance().ttl().unwrap_or(0)
     }
 
-    /// Returns the cumulative protocol fee collected by this pair as
-    /// `(token_a_amount, token_b_amount)`.
+    /// Returns the cumulative protocol fee accrued by this pair as
+    /// `(token_a_amount, token_b_amount)`, including both outstanding and
+    /// already-collected fees.
     ///
-    /// Protocol fees are a share of the existing swap fee and are forwarded to
-    /// the factory's `fee_to` at swap time. This view exposes the cumulative
-    /// amounts for accounting and acceptance testing.
+    /// Protocol fees are a share of the existing swap or flash-loan fee.
     pub fn get_protocol_fee_balance(env: Env) -> (i128, i128) {
-        let fee_a = env.storage().instance().get(&Symbol::new(&env, "ProtocolFeeA")).unwrap_or(0);
-        let fee_b = env.storage().instance().get(&Symbol::new(&env, "ProtocolFeeB")).unwrap_or(0);
-        (fee_a, fee_b)
+        let fees = get_protocol_fee_state(&env);
+        (fees.fee_a.saturating_add(fees.collected_a), fees.fee_b.saturating_add(fees.collected_b))
+    }
+
+    /// Transfers accrued protocol fees to the factory's current fee recipient.
+    ///
+    /// Collection is permissionless. Accrued amounts remain excluded from
+    /// reserves until both token transfers succeed.
+    pub fn collect_protocol_fees(env: Env) -> Result<(), PairError> {
+        let _guard = reentrancy::ReentrancyGuard::acquire(&env)?;
+        let pair = get_pair_state(&env).ok_or(PairError::NotInitialized)?;
+        let mut fees = get_protocol_fee_state(&env);
+        if fees.fee_a == 0 && fees.fee_b == 0 {
+            return Ok(());
+        }
+
+        let fee_to = match FactoryClient::new(&env, &pair.factory).try_get_fee_to() {
+            Ok(Ok(Some(fee_to))) => fee_to,
+            _ => return Err(PairError::FeeToUnavailable),
+        };
+        let total_a = fees.collected_a.checked_add(fees.fee_a).ok_or(PairError::Overflow)?;
+        let total_b = fees.collected_b.checked_add(fees.fee_b).ok_or(PairError::Overflow)?;
+        let contract = env.current_contract_address();
+
+        if fees.fee_a > 0 {
+            TokenClient::new(&env, &pair.token_a).transfer(&contract, &fee_to, &fees.fee_a);
+        }
+        if fees.fee_b > 0 {
+            TokenClient::new(&env, &pair.token_b).transfer(&contract, &fee_to, &fees.fee_b);
+        }
+
+        let collected_a = fees.fee_a;
+        let collected_b = fees.fee_b;
+        fees.fee_a = 0;
+        fees.fee_b = 0;
+        fees.collected_a = total_a;
+        fees.collected_b = total_b;
+        set_protocol_fee_state(&env, &fees);
+        Self::extend_instance_ttl(&env);
+        PairEvents::protocol_fee_collected(&env, &fee_to, collected_a, collected_b);
+
+        Ok(())
     }
 
     // ─────────────────────────────────────────
@@ -1018,14 +1094,22 @@ impl Pair {
     /// Syncs reserves to actual token balances and updates the oracle timestamp.
     ///
     /// Call after an unsolicited token transfer when the caller wants the
-    /// donation recognized as reserves before the next swap.
+    /// donation recognized as reserves before the next swap. Accrued protocol
+    /// fees remain excluded from reserves.
     pub fn sync(env: Env) -> Result<(), PairError> {
         let _guard = reentrancy::ReentrancyGuard::acquire(&env)?;
         let mut state = get_pair_state(&env).ok_or(PairError::NotInitialized)?;
         let contract = env.current_contract_address();
 
-        let balance_a = TokenClient::new(&env, &state.token_a).balance(&contract);
-        let balance_b = TokenClient::new(&env, &state.token_b).balance(&contract);
+        let protocol_fees = get_protocol_fee_state(&env);
+        let balance_a = TokenClient::new(&env, &state.token_a)
+            .balance(&contract)
+            .checked_sub(protocol_fees.fee_a)
+            .ok_or(PairError::Overflow)?;
+        let balance_b = TokenClient::new(&env, &state.token_b)
+            .balance(&contract)
+            .checked_sub(protocol_fees.fee_b)
+            .ok_or(PairError::Overflow)?;
 
         state.reserve_a = balance_a;
         state.reserve_b = balance_b;
@@ -1100,9 +1184,15 @@ impl Pair {
         // including unsolicited donations. Such a donation can relax the
         // fee-adjusted K check only by its own input amount; it does not bypass
         // the invariant. Call sync() first to recognize it as reserves instead.
-        let balance_a = TokenClient::new(env, &pair.token_a).balance(&contract_address);
-
-        let balance_b = TokenClient::new(env, &pair.token_b).balance(&contract_address);
+        let mut protocol_fees = get_protocol_fee_state(env);
+        let balance_a = TokenClient::new(env, &pair.token_a)
+            .balance(&contract_address)
+            .checked_sub(protocol_fees.fee_a)
+            .ok_or(PairError::Overflow)?;
+        let balance_b = TokenClient::new(env, &pair.token_b)
+            .balance(&contract_address)
+            .checked_sub(protocol_fees.fee_b)
+            .ok_or(PairError::Overflow)?;
 
         let amount_a_in = (balance_a - (pair.reserve_a - amount_a_out)).max(0);
 
@@ -1143,68 +1233,26 @@ impl Pair {
         // the swap fee already charged by this pair (not an additional fee).
         // It is expressed in basis points of that fee: 0 = no protocol cut,
         // 10000 = the entire swap fee goes to the protocol.
-        let protocol_fee_to = match FactoryClient::new(env, &pair.factory).try_get_fee_to() {
-            Ok(Ok(Some(fee_to))) => Some(fee_to),
-            _ => None,
-        };
-        let protocol_fee_bps: u32 = match FactoryClient::new(env, &pair.factory).try_get_fee_bps() {
-            Ok(Ok(bps)) => bps.min(10_000),
-            _ => 0,
-        };
-
-        let protocol_fee_a = if protocol_fee_to.is_some() && protocol_fee_bps > 0 && amount_a_in > 0
-        {
-            amount_a_in.saturating_mul(fee).saturating_mul(protocol_fee_bps as i128) / 100_000_000
+        let protocol_fee_bps = get_protocol_fee_bps(env, &pair.factory);
+        let protocol_fee_rate =
+            fee.checked_mul(protocol_fee_bps as i128).ok_or(PairError::Overflow)?;
+        let protocol_fee_a = if amount_a_in > 0 && protocol_fee_bps > 0 {
+            fee_share(amount_a_in, protocol_fee_rate, 100_000_000)?
         } else {
             0
         };
-        let protocol_fee_b = if protocol_fee_to.is_some() && protocol_fee_bps > 0 && amount_b_in > 0
-        {
-            amount_b_in.saturating_mul(fee).saturating_mul(protocol_fee_bps as i128) / 100_000_000
+        let protocol_fee_b = if amount_b_in > 0 && protocol_fee_bps > 0 {
+            fee_share(amount_b_in, protocol_fee_rate, 100_000_000)?
         } else {
             0
         };
 
-        if let Some(fee_to) = protocol_fee_to {
-            if protocol_fee_a > 0 {
-                TokenClient::new(env, &pair.token_a).transfer(
-                    &contract_address,
-                    &fee_to,
-                    &protocol_fee_a,
-                );
-            }
-            if protocol_fee_b > 0 {
-                TokenClient::new(env, &pair.token_b).transfer(
-                    &contract_address,
-                    &fee_to,
-                    &protocol_fee_b,
-                );
-            }
-
-            if protocol_fee_a > 0 || protocol_fee_b > 0 {
-                let fee_a_key = Symbol::new(env, "ProtocolFeeA");
-                let fee_b_key = Symbol::new(env, "ProtocolFeeB");
-                let total_a: i128 = env
-                    .storage()
-                    .instance()
-                    .get(&fee_a_key)
-                    .unwrap_or(0i128)
-                    .saturating_add(protocol_fee_a);
-                let total_b: i128 = env
-                    .storage()
-                    .instance()
-                    .get(&fee_b_key)
-                    .unwrap_or(0i128)
-                    .saturating_add(protocol_fee_b);
-                env.storage().instance().set(&fee_a_key, &total_a);
-                env.storage().instance().set(&fee_b_key, &total_b);
-
-                #[allow(deprecated)]
-                env.events().publish(
-                    (Symbol::new(env, "protocol_fee_collected"),),
-                    (fee_to, protocol_fee_a, protocol_fee_b, fee_bps),
-                );
-            }
+        protocol_fees.fee_a =
+            protocol_fees.fee_a.checked_add(protocol_fee_a).ok_or(PairError::Overflow)?;
+        protocol_fees.fee_b =
+            protocol_fees.fee_b.checked_add(protocol_fee_b).ok_or(PairError::Overflow)?;
+        if protocol_fee_a > 0 || protocol_fee_b > 0 {
+            set_protocol_fee_state(env, &protocol_fees);
         }
 
         pair.reserve_a = balance_a.checked_sub(protocol_fee_a).ok_or(PairError::Overflow)?;
