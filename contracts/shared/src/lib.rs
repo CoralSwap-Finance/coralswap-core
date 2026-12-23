@@ -230,7 +230,7 @@ pub enum QuoteError {
     ZeroAmount,
     /// A reserve is `<= 0`, or the requested output drains the pool.
     InsufficientLiquidity,
-    /// An intermediate product overflowed `i128`.
+    /// The quote exceeds the supported integer range.
     Overflow,
     /// The quote truncated to zero (dust policy, issue #393).
     Dust,
@@ -259,20 +259,46 @@ pub fn quote_output_amount(
     }
     let fee_factor = fee_factor(fee_bps)?;
 
-    let amount_in_with_fee = amount_in.checked_mul(fee_factor).ok_or(QuoteError::Overflow)?;
-    let numerator = amount_in_with_fee.checked_mul(reserve_out).ok_or(QuoteError::Overflow)?;
-    let denominator = reserve_in
-        .checked_mul(BPS_DENOMINATOR)
-        .ok_or(QuoteError::Overflow)?
-        .checked_add(amount_in_with_fee)
+    let amount_in_with_fee = U256::from(amount_in as u128)
+        .checked_mul(U256::from(fee_factor as u128))
+        .ok_or(QuoteError::Overflow)?;
+    let reserve_out = U256::from(reserve_out as u128);
+    let denominator = U256::from(reserve_in as u128)
+        .checked_mul(U256::from(BPS_DENOMINATOR as u128))
+        .and_then(|reserve| reserve.checked_add(amount_in_with_fee))
         .ok_or(QuoteError::Overflow)?;
 
-    let out = numerator / denominator;
+    let out = amount_in_with_fee
+        .checked_mul(reserve_out)
+        .map(|numerator| numerator / denominator)
+        .unwrap_or_else(|| mul_div_floor(reserve_out, amount_in_with_fee, denominator));
     // Dust policy (issue 393): truncated zero outputs are typed errors.
-    if out <= 0 {
+    if out == U256::ZERO {
         return Err(QuoteError::Dust);
     }
-    Ok(out)
+    if out > U256::from(i128::MAX as u128) {
+        return Err(QuoteError::Overflow);
+    }
+    Ok(out.as_u128() as i128)
+}
+
+fn mul_div_floor(a: U256, b: U256, denominator: U256) -> U256 {
+    let one = U256::from(1u8);
+    let two = U256::from(2u8);
+    let mut quotient = U256::ZERO;
+    let mut remainder = U256::ZERO;
+
+    // Keep the product divided incrementally when its full value exceeds U256.
+    for bit in (0..128).rev() {
+        let mut partial = remainder * two;
+        if (a >> bit) & one == one {
+            partial += b;
+        }
+        quotient = quotient * two + partial / denominator;
+        remainder = partial % denominator;
+    }
+
+    quotient
 }
 
 /// Exact-output quote: input required to receive `amount_out` from
@@ -394,5 +420,112 @@ mod quote_input_amount_tests {
             quote_input_amount(i128::MAX - 1, i128::MAX, i128::MAX, 0),
             Err(QuoteError::Overflow)
         );
+    }
+}
+
+#[cfg(test)]
+mod quote_output_amount_tests {
+    use super::{quote_input_amount, quote_output_amount, QuoteError};
+    use num_bigint::BigUint;
+    use proptest::prelude::*;
+
+    fn reference_output(
+        amount_in: i128,
+        reserve_in: i128,
+        reserve_out: i128,
+        fee_bps: u32,
+    ) -> BigUint {
+        let fee_factor = BigUint::from(10_000u32 - fee_bps);
+        let amount_in_with_fee = BigUint::from(amount_in as u128) * &fee_factor;
+        (&amount_in_with_fee * BigUint::from(reserve_out as u128))
+            / (BigUint::from(reserve_in as u128) * 10_000u32 + amount_in_with_fee)
+    }
+
+    fn reference_input(
+        amount_out: i128,
+        reserve_in: i128,
+        reserve_out: i128,
+        fee_bps: u32,
+    ) -> BigUint {
+        let numerator =
+            BigUint::from(reserve_in as u128) * BigUint::from(amount_out as u128) * 10_000u32;
+        let denominator = BigUint::from((reserve_out - amount_out) as u128) * (10_000u32 - fee_bps);
+        let quotient = &numerator / &denominator;
+        quotient + BigUint::from((&numerator % denominator) != BigUint::from(0u8))
+    }
+
+    fn biguint_to_i128(value: &BigUint) -> i128 {
+        let bytes = value.to_bytes_le();
+        assert!(bytes.len() <= 16);
+        let mut result = [0u8; 16];
+        result[..bytes.len()].copy_from_slice(&bytes);
+        u128::from_le_bytes(result) as i128
+    }
+
+    fn fraction_of(value: u128, numerator: u128, denominator: u128) -> u128 {
+        (value / denominator) * numerator + (value % denominator) * numerator / denominator
+    }
+
+    #[test]
+    fn large_18_decimal_quotes_match_big_integer_reference() {
+        let cases = [
+            (10i128.pow(19), 10i128.pow(24), 10i128.pow(24), 30),
+            (10i128.pow(24), 10i128.pow(30), 10i128.pow(30), 30),
+            (i128::MAX, i128::MAX, i128::MAX, 0),
+        ];
+
+        for (amount_in, reserve_in, reserve_out, fee_bps) in cases {
+            let expected = reference_output(amount_in, reserve_in, reserve_out, fee_bps);
+            let actual = quote_output_amount(amount_in, reserve_in, reserve_out, fee_bps).unwrap();
+            assert_eq!(BigUint::from(actual as u128), expected);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 10_000,
+            .. ProptestConfig::default()
+        })]
+
+        #[test]
+        fn large_quotes_round_trip_without_overflow(
+            reserve_in in 2u128..=10u128.pow(36),
+            reserve_out in 2u128..=10u128.pow(36),
+            amount_fraction in 1u128..=1_000_000,
+            input_fraction in 1u128..=1_000_000,
+            fee_bps in 0u32..=999,
+        ) {
+            let reserve_in = reserve_in as i128;
+            let reserve_out = reserve_out as i128;
+            let amount_out = (fraction_of(reserve_out as u128 - 1, amount_fraction, 2_000_000) + 1) as i128;
+            let amount_in = (fraction_of(reserve_in as u128 - 1, input_fraction, 1_000_000) + 1) as i128;
+
+            let expected_input =
+                reference_input(amount_out, reserve_in, reserve_out, fee_bps);
+            prop_assert!(expected_input <= BigUint::from(i128::MAX as u128));
+            let quoted_input =
+                quote_input_amount(amount_out, reserve_in, reserve_out, fee_bps);
+            prop_assert_eq!(
+                quoted_input,
+                Ok(biguint_to_i128(&expected_input))
+            );
+
+            let round_trip =
+                quote_output_amount(quoted_input.unwrap(), reserve_in, reserve_out, fee_bps);
+            prop_assert!(round_trip.unwrap() >= amount_out);
+
+            let expected_output =
+                reference_output(amount_in, reserve_in, reserve_out, fee_bps);
+            let quoted_output =
+                quote_output_amount(amount_in, reserve_in, reserve_out, fee_bps);
+            if expected_output == BigUint::from(0u8) {
+                prop_assert_eq!(quoted_output, Err(QuoteError::Dust));
+            } else {
+                prop_assert_eq!(
+                    quoted_output,
+                    Ok(biguint_to_i128(&expected_output))
+                );
+            }
+        }
     }
 }

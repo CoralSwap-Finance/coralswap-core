@@ -336,6 +336,24 @@ fn test_get_best_path_direct_pair() {
 }
 
 #[test]
+fn test_get_best_path_selects_large_18_decimal_pool() {
+    let env = Env::default();
+    let (router_id, factory_id) = deploy_router(&env);
+    let router = RouterClient::new(&env, &router_id);
+    let tokens = generate_tokens(&env, 2);
+    let token_a = tokens.get(0).unwrap();
+    let token_b = tokens.get(1).unwrap();
+
+    setup_pair(&env, &factory_id, &token_a, &token_b, 10i128.pow(30), 10i128.pow(30));
+
+    let (path, expected_out) = router.get_best_path(&token_a, &token_b, &10i128.pow(24));
+    assert_eq!(path.len(), 2);
+    assert_eq!(path.get(0).unwrap(), token_a);
+    assert_eq!(path.get(1).unwrap(), token_b);
+    assert!(expected_out > 0);
+}
+
+#[test]
 fn test_get_best_path_two_hop() {
     let env = Env::default();
     let (router_id, factory_id) = deploy_router(&env);

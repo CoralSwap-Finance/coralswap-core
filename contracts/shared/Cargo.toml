@@ -21,3 +21,5 @@ ethnum = { workspace = true }
 
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
+num-bigint = "0.4"
+proptest = "=1.11.0"
