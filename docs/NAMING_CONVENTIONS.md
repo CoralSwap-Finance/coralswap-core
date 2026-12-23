@@ -83,11 +83,30 @@ Rules:
 | Pair     | `stl_thrsh`                | stale threshold updated |
 | Pair     | `protocol_fee`             | protocol fee collected on pair |
 | Pair     | `flash_loan`               | flash loan executed     |
-| LpToken  | `approve` / `transfer` / `mint` / `burn` | SEP-41 standard events |
-| LpToken  | `paused` / `unpaused` / `adm_xfer` | admin lifecycle |
+| LpToken  | `approve` / `transfer` / `mint` / `burn` / `set_admin` | SEP-41 / CAP-67 token events |
+| LpToken  | `paused` / `unpaused` | pause lifecycle |
 
 `mint_1t` was renamed to `mint_ss` in issue #382 so both single-side events
 share the `_ss` suffix.
+
+### LP token event shapes
+
+The LP token's standard events use the same topics and data as the Stellar
+Asset Contract. Topics include the event symbol as their first element.
+
+| Event | Topics | Data |
+|-------|--------|------|
+| `transfer` | `("transfer", from, to)` | `amount` |
+| `approve` | `("approve", from, spender)` | `(amount, expiration_ledger)` |
+| `mint` | `("mint", to)` | `amount` |
+| `burn` | `("burn", from)` | `amount` |
+| `set_admin` | `("set_admin",)` | `new_admin` |
+
+`permit` emits the same `approve` event as `approve`, using its signed deadline
+as `expiration_ledger`. Removing an allowance emits `approve` with amount and
+expiration ledger both set to `0`. Zero-value transfers still emit `transfer`.
+The non-standard pause lifecycle events are `("paused", admin)` and
+`("unpaused", admin)`, with empty data.
 
 ## Storage keys are not event symbols
 

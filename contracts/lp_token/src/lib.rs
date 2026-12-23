@@ -22,7 +22,9 @@ mod errors;
 mod storage;
 
 use errors::LpTokenError;
-use soroban_sdk::{contract, contractimpl, xdr::ToXdr, Address, Bytes, BytesN, Env, String};
+use soroban_sdk::{
+    contract, contractevent, contractimpl, xdr::ToXdr, Address, Bytes, BytesN, Env, String,
+};
 use storage::{AllowanceEntry, LpTokenKey, TokenMetadata};
 
 // Shared LP persistent TTL policy (issue #390). See coralswap-shared for cadence math.
@@ -33,9 +35,63 @@ use coralswap_shared::{
 #[contract]
 pub struct LpToken;
 
-// `deprecated`: Events::publish is superseded by the #[contractevent] macro;
-// migration pending.
-#[allow(deprecated)]
+#[contractevent]
+#[derive(Clone)]
+pub struct Transfer {
+    #[topic]
+    pub from: Address,
+    #[topic]
+    pub to: Address,
+    pub amount: i128,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct Approve {
+    #[topic]
+    pub from: Address,
+    #[topic]
+    pub spender: Address,
+    pub amount: i128,
+    pub expiration_ledger: u32,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct Mint {
+    #[topic]
+    pub to: Address,
+    pub amount: i128,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct Burn {
+    #[topic]
+    pub from: Address,
+    pub amount: i128,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct SetAdmin {
+    pub new_admin: Address,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct Paused {
+    #[topic]
+    pub admin: Address,
+}
+
+#[contractevent]
+#[derive(Clone)]
+pub struct Unpaused {
+    #[topic]
+    pub admin: Address,
+}
+
 #[contractimpl]
 impl LpToken {
     /// Initialize the LP token with metadata and admin
@@ -105,8 +161,7 @@ impl LpToken {
         // Atomically update admin
         env.storage().instance().set(&LpTokenKey::Admin, &new_admin);
 
-        // Emit AdminTransferred event
-        env.events().publish((soroban_sdk::symbol_short!("adm_xfer"), old_admin, new_admin), ());
+        SetAdmin { new_admin }.publish(&env);
 
         Ok(())
     }
@@ -158,8 +213,7 @@ impl LpToken {
         // Set paused state
         env.storage().instance().set(&LpTokenKey::Paused, &true);
 
-        // Emit Paused event
-        env.events().publish((soroban_sdk::symbol_short!("paused"), admin), ());
+        Paused { admin }.publish(&env);
 
         Ok(())
     }
@@ -176,8 +230,7 @@ impl LpToken {
         // Set paused state
         env.storage().instance().set(&LpTokenKey::Paused, &false);
 
-        // Emit Unpaused event
-        env.events().publish((soroban_sdk::symbol_short!("unpaused"), admin), ());
+        Unpaused { admin }.publish(&env);
 
         Ok(())
     }
@@ -240,12 +293,7 @@ impl LpToken {
         let digest_bytes: Bytes = digest.into();
         env.crypto().ed25519_verify(&pk_bytes, &digest_bytes, &signature);
 
-        let key = LpTokenKey::Allowance(owner.clone(), spender.clone());
-        let allowance_entry = AllowanceEntry { amount, expiration_ledger: deadline };
-        env.storage().persistent().set(&key, &allowance_entry);
-
-        let ledgers_to_live = deadline.saturating_sub(env.ledger().sequence());
-        env.storage().persistent().extend_ttl(&key, ledgers_to_live, ledgers_to_live);
+        Self::set_allowance(&env, &owner, &spender, amount, deadline);
 
         let nonce_key = LpTokenKey::Nonce(owner.clone());
         env.storage().persistent().set(&nonce_key, &(nonce + 1));
@@ -288,25 +336,7 @@ impl LpToken {
             return Err(LpTokenError::InvalidExpiration);
         }
 
-        let key = LpTokenKey::Allowance(from.clone(), spender.clone());
-
-        if amount == 0 {
-            // Remove allowance if amount is 0
-            env.storage().persistent().remove(&key);
-        } else {
-            let allowance_entry = AllowanceEntry { amount, expiration_ledger };
-            env.storage().persistent().set(&key, &allowance_entry);
-
-            // Set TTL for the allowance entry
-            let ledgers_to_live = expiration_ledger.saturating_sub(env.ledger().sequence());
-            env.storage().persistent().extend_ttl(&key, ledgers_to_live, ledgers_to_live);
-        }
-
-        // Emit approve event
-        env.events().publish(
-            (soroban_sdk::symbol_short!("approve"), from, spender),
-            (amount, expiration_ledger),
-        );
+        Self::set_allowance(&env, &from, &spender, amount, expiration_ledger);
 
         Ok(())
     }
@@ -426,8 +456,7 @@ impl LpToken {
 
         env.storage().instance().set(&LpTokenKey::TotalSupply, &new_total_supply);
 
-        // Emit mint event
-        env.events().publish((soroban_sdk::symbol_short!("mint"), admin, to), amount);
+        Mint { to, amount }.publish(&env);
 
         Ok(())
     }
@@ -461,8 +490,7 @@ impl LpToken {
             total_supply.checked_sub(amount).ok_or(LpTokenError::InsufficientBalance)?;
         env.storage().instance().set(&LpTokenKey::TotalSupply, &new_total_supply);
 
-        // Emit burn event
-        env.events().publish((soroban_sdk::symbol_short!("burn"), from), amount);
+        Burn { from, amount }.publish(&env);
 
         Ok(())
     }
@@ -492,7 +520,7 @@ impl LpToken {
         let new_total_supply =
             total_supply.checked_sub(amount).ok_or(LpTokenError::InsufficientBalance)?;
         env.storage().instance().set(&LpTokenKey::TotalSupply, &new_total_supply);
-        env.events().publish((soroban_sdk::symbol_short!("burn"), from), amount);
+        Burn { from, amount }.publish(&env);
         Ok(())
     }
 
@@ -544,32 +572,56 @@ impl LpToken {
             return Err(LpTokenError::InsufficientBalance);
         }
 
-        if amount == 0 {
-            return Ok(());
+        if amount != 0 {
+            // Debit from sender
+            let from_key = LpTokenKey::Balance(from.clone());
+            let from_balance: i128 = env.storage().persistent().get(&from_key).unwrap_or(0);
+
+            if from_balance < amount {
+                return Err(LpTokenError::InsufficientBalance);
+            }
+
+            let new_from_balance = from_balance - amount;
+            Self::write_balance(env.storage(), &from_key, new_from_balance);
+
+            // Credit to receiver
+            let to_key = LpTokenKey::Balance(to.clone());
+            let to_balance: i128 = env.storage().persistent().get(&to_key).unwrap_or(0);
+            let new_to_balance = to_balance.checked_add(amount).ok_or(LpTokenError::Overflow)?;
+            Self::write_balance(env.storage(), &to_key, new_to_balance);
         }
 
-        // Debit from sender
-        let from_key = LpTokenKey::Balance(from.clone());
-        let from_balance: i128 = env.storage().persistent().get(&from_key).unwrap_or(0);
-
-        if from_balance < amount {
-            return Err(LpTokenError::InsufficientBalance);
-        }
-
-        let new_from_balance = from_balance - amount;
-        Self::write_balance(env.storage(), &from_key, new_from_balance);
-
-        // Credit to receiver
-        let to_key = LpTokenKey::Balance(to.clone());
-        let to_balance: i128 = env.storage().persistent().get(&to_key).unwrap_or(0);
-        let new_to_balance = to_balance.checked_add(amount).ok_or(LpTokenError::Overflow)?;
-        Self::write_balance(env.storage(), &to_key, new_to_balance);
-
-        // Emit transfer event
-        env.events()
-            .publish((soroban_sdk::symbol_short!("transfer"), from.clone(), to.clone()), amount);
+        Transfer { from: from.clone(), to: to.clone(), amount }.publish(env);
 
         Ok(())
+    }
+
+    fn set_allowance(
+        env: &Env,
+        from: &Address,
+        spender: &Address,
+        amount: i128,
+        expiration_ledger: u32,
+    ) {
+        let key = LpTokenKey::Allowance(from.clone(), spender.clone());
+
+        if amount == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            let allowance_entry = AllowanceEntry { amount, expiration_ledger };
+            env.storage().persistent().set(&key, &allowance_entry);
+
+            let ledgers_to_live = expiration_ledger.saturating_sub(env.ledger().sequence());
+            env.storage().persistent().extend_ttl(&key, ledgers_to_live, ledgers_to_live);
+        }
+
+        Approve {
+            from: from.clone(),
+            spender: spender.clone(),
+            amount,
+            expiration_ledger: if amount == 0 { 0 } else { expiration_ledger },
+        }
+        .publish(env);
     }
 
     /// Internal function to spend allowance
@@ -631,6 +683,9 @@ impl LpToken {
 #[cfg(test)]
 mod test;
 
+#[cfg(test)]
+mod event_conformance;
+
 // ─────────────────────────────────────────────────────────────────────────
 // Compile-time naming-convention checks (issue #382).
 //
@@ -656,7 +711,7 @@ const fn is_convention_symbol(name: &str) -> bool {
     true
 }
 
-const _: () = assert!(is_convention_symbol("adm_xfer"));
+const _: () = assert!(is_convention_symbol("set_admin"));
 const _: () = assert!(is_convention_symbol("paused"));
 const _: () = assert!(is_convention_symbol("unpaused"));
 const _: () = assert!(is_convention_symbol("approve"));
