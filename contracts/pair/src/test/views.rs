@@ -7,6 +7,8 @@ use soroban_sdk::{testutils::Address as _, testutils::Ledger, Address, Env};
 
 fn setup_test_env() -> (Env, PairClient<'static>) {
     let env = Env::default();
+    env.ledger().set_timestamp(1_760_000_000);
+    env.ledger().set_sequence_number(55_000_000);
     // BLANKET MOCK (issue #314): read-only view assertions, not authorization.
     // Guards are covered by the per-contract `auth_matrix` module.
     env.mock_all_auths();
@@ -129,6 +131,8 @@ fn test_get_reserves_after_state_change() {
 #[test]
 fn test_get_current_fee_bps_with_state() {
     let env = Env::default();
+    env.ledger().set_timestamp(1_760_000_000);
+    env.ledger().set_sequence_number(55_000_000);
     // BLANKET MOCK (issue #314): read-only view assertions, not authorization.
     // Guards are covered by the per-contract `auth_matrix` module.
     env.mock_all_auths();
@@ -144,7 +148,7 @@ fn test_get_current_fee_bps_with_state() {
         max_fee_bps: 100,
         ramp_up_multiplier: 2,
         cooldown_divisor: 2,
-        last_fee_update: 0,
+        last_fee_update_ledger: 55_000_000,
         decay_threshold_blocks: 100,
         stale_threshold: DEFAULT_STALE_LEDGER_THRESHOLD,
     };

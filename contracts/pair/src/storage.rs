@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, Address, Env};
+use soroban_sdk::{contracttype, Address, Env, TryFromVal, Val};
 
 #[contracttype]
 #[derive(Clone, Debug)]
@@ -23,7 +23,10 @@ pub struct FeeState {
     pub max_fee_bps: u32,
     pub ramp_up_multiplier: u32,
     pub cooldown_divisor: u32,
-    pub last_fee_update: u64,
+    pub last_fee_update_ledger: u64,
+    /// Number of idle ledgers per exponential decay step.
+    ///
+    /// This is distinct from `stale_threshold`, which gates when decay begins.
     pub decay_threshold_blocks: u64,
     /// Configurable staleness threshold in ledgers.
     ///
@@ -38,6 +41,21 @@ pub struct FeeState {
     ///
     /// This threshold can only be updated by calling `Pair::set_stale_threshold()`
     /// with factory admin authorization.
+    pub stale_threshold: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct LegacyFeeState {
+    pub vol_accumulator: i128,
+    pub ema_alpha: i128,
+    pub baseline_fee_bps: u32,
+    pub min_fee_bps: u32,
+    pub max_fee_bps: u32,
+    pub ramp_up_multiplier: u32,
+    pub cooldown_divisor: u32,
+    pub last_fee_update: u64,
+    pub decay_threshold_blocks: u64,
     pub stale_threshold: u32,
 }
 
@@ -211,7 +229,31 @@ pub fn set_pair_state(env: &Env, state: &PairStorage) {
 // ---------------------------------------------------------------------------
 
 pub fn get_fee_state(env: &Env) -> Option<FeeState> {
-    env.storage().instance().get(&DataKey::FeeState)
+    let stored: Val = env.storage().instance().get(&DataKey::FeeState)?;
+    if let Ok(state) = FeeState::try_from_val(env, &stored) {
+        return Some(state);
+    }
+
+    // Older deployments stored a Unix timestamp in `last_fee_update`. Decode
+    // that original shape, reset the clock, and persist the new schema once.
+    let legacy = match LegacyFeeState::try_from_val(env, &stored) {
+        Ok(state) => state,
+        Err(_) => panic!("stored FeeState has an unsupported schema"),
+    };
+    let state = FeeState {
+        vol_accumulator: legacy.vol_accumulator,
+        ema_alpha: legacy.ema_alpha,
+        baseline_fee_bps: legacy.baseline_fee_bps,
+        min_fee_bps: legacy.min_fee_bps,
+        max_fee_bps: legacy.max_fee_bps,
+        ramp_up_multiplier: legacy.ramp_up_multiplier,
+        cooldown_divisor: legacy.cooldown_divisor,
+        last_fee_update_ledger: env.ledger().sequence() as u64,
+        decay_threshold_blocks: legacy.decay_threshold_blocks,
+        stale_threshold: legacy.stale_threshold,
+    };
+    set_fee_state(env, &state);
+    Some(state)
 }
 
 pub fn set_fee_state(env: &Env, state: &FeeState) {

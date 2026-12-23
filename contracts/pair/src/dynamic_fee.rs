@@ -21,8 +21,9 @@ use soroban_sdk::Env;
 //! cannot pin the fee at maximum forever.
 //!
 //! ## Cooldown / time decay
-//! When the pool is idle (no trades), [`decay_stale_ema`] applies exponential
-//! decay: each `decay_threshold_blocks` of quiet ledgers divides
+//! When the pool is idle (no trades), [`decay_stale_ema`] waits for
+//! `stale_threshold` ledgers, then applies exponential decay: each
+//! `decay_threshold_blocks` of total idle time (including the stale delay) divides
 //! `vol_accumulator` by `cooldown_divisor`. Repeated quiet periods compound,
 //! driving the accumulator — and hence the fee — back toward
 //! `baseline_fee_bps`.
@@ -116,8 +117,8 @@ pub fn update_volatility(
         fee_state.vol_accumulator = fee_state.vol_accumulator.min(max_vol);
     }
 
-    // --- Timestamp ----------------------------------------------------------
-    fee_state.last_fee_update = env.ledger().timestamp();
+    // --- Ledger clock -------------------------------------------------------
+    fee_state.last_fee_update_ledger = env.ledger().sequence() as u64;
 
     Ok(())
 }
@@ -153,15 +154,28 @@ pub fn compute_fee_bps(fee_state: &FeeState) -> u32 {
     fee.clamp(fee_state.min_fee_bps as i128, fee_state.max_fee_bps as i128) as u32
 }
 
+/// Returns the fee state after applying any currently eligible idle decay.
+///
+/// The returned state is a clone; callers that only quote or display fees do
+/// not persist view-time decay. Trading paths can persist the returned state
+/// together with their other fee-state updates.
+pub fn effective_fee_state(env: &Env, fee_state: &FeeState) -> FeeState {
+    let mut effective = fee_state.clone();
+    decay_stale_ema(env, &mut effective);
+    effective
+}
+
 /// Decays the volatility accumulator if the pool has been idle.
 ///
-/// Uses the configurable `stale_threshold` field to determine when
-/// the pool should begin time-based decay. The threshold can be updated
-/// via `Pair::set_stale_threshold()` (factory-admin-gated).
+/// `stale_threshold` is the configurable idle delay before decay starts.
+/// Once that gate is met, `decay_threshold_blocks` controls the number of
+/// total idle ledgers per exponential decay step, including the stale delay.
 pub fn decay_stale_ema(env: &Env, fee_state: &mut FeeState) {
     let current_ledger = env.ledger().sequence() as u64;
 
-    if current_ledger > fee_state.last_fee_update + (fee_state.stale_threshold as u64) {
+    if current_ledger.saturating_sub(fee_state.last_fee_update_ledger)
+        > fee_state.stale_threshold as u64
+    {
         apply_time_decay(env, fee_state, current_ledger);
     }
 }
@@ -172,7 +186,16 @@ pub fn decay_stale_ema(env: &Env, fee_state: &mut FeeState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::Env;
+    use soroban_sdk::{testutils::Ledger as _, Env};
+
+    const TEST_LEDGER_SEQUENCE: u32 = 55_000_000;
+
+    fn test_env() -> Env {
+        let env = Env::default();
+        env.ledger().set_timestamp(1_760_000_000);
+        env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE);
+        env
+    }
 
     /// Helper: build a default FeeState for testing.
     fn default_fee_state(alpha: i128) -> FeeState {
@@ -184,7 +207,7 @@ mod tests {
             max_fee_bps: 100,
             ramp_up_multiplier: 2,
             cooldown_divisor: 2,
-            last_fee_update: 0,
+            last_fee_update_ledger: TEST_LEDGER_SEQUENCE as u64,
             decay_threshold_blocks: 100,
             stale_threshold: DEFAULT_STALE_LEDGER_THRESHOLD,
         }
@@ -194,7 +217,7 @@ mod tests {
 
     #[test]
     fn large_trade_produces_larger_update_than_small_trade() {
-        let env = Env::default();
+        let env = test_env();
         let alpha = SCALE / 10; // 10 %
         let total_reserve = 1_000_000;
         let price_delta = 500;
@@ -219,7 +242,7 @@ mod tests {
 
     #[test]
     fn ema_smooths_observations_towards_steady_state() {
-        let env = Env::default();
+        let env = test_env();
         let alpha = SCALE / 10; // 10 %
         let total_reserve = 1_000_000;
         let trade_size = 100_000; // 10 % of reserve
@@ -258,7 +281,7 @@ mod tests {
 
     #[test]
     fn alpha_controls_responsiveness() {
-        let env = Env::default();
+        let env = test_env();
         let total_reserve = 1_000_000;
         let trade_size = 100_000;
         let price_delta = 1_000;
@@ -284,7 +307,7 @@ mod tests {
 
     #[test]
     fn zero_price_delta_does_not_increase_volatility() {
-        let env = Env::default();
+        let env = test_env();
         let alpha = SCALE / 10;
         let mut state = default_fee_state(alpha);
         // Seed with some existing volatility.
@@ -300,26 +323,24 @@ mod tests {
         );
     }
 
-    // ------ Timestamp --------------------------------------------------------
+    // ------ Ledger clock ----------------------------------------------------
 
     #[test]
-    fn timestamp_is_updated_after_call() {
-        let env = Env::default();
+    fn ledger_sequence_is_updated_after_call() {
+        let env = test_env();
         let mut state = default_fee_state(SCALE / 10);
-        assert_eq!(state.last_fee_update, 0);
+        assert_eq!(state.last_fee_update_ledger, TEST_LEDGER_SEQUENCE as u64);
 
         update_volatility(&env, &mut state, 100, 1_000, 1_000_000).unwrap();
 
-        // Soroban default test env ledger timestamp is 0, but the field must
-        // equal whatever the ledger reports.
-        assert_eq!(state.last_fee_update, env.ledger().timestamp());
+        assert_eq!(state.last_fee_update_ledger, TEST_LEDGER_SEQUENCE as u64);
     }
 
     // ------ Overflow safety --------------------------------------------------
 
     #[test]
     fn overflow_on_huge_price_delta_returns_error() {
-        let env = Env::default();
+        let env = test_env();
         let mut state = default_fee_state(SCALE / 10);
 
         // price_delta near i128::MAX should overflow in checked_mul.
@@ -329,7 +350,7 @@ mod tests {
 
     #[test]
     fn overflow_on_huge_trade_size_returns_error() {
-        let env = Env::default();
+        let env = test_env();
         let mut state = default_fee_state(SCALE / 10);
 
         let result = update_volatility(&env, &mut state, 100, i128::MAX, 1);
@@ -340,7 +361,7 @@ mod tests {
 
     #[test]
     fn negative_price_delta_returns_error() {
-        let env = Env::default();
+        let env = test_env();
         let mut state = default_fee_state(SCALE / 10);
 
         let result = update_volatility(&env, &mut state, -1, 1_000, 1_000_000);
@@ -349,7 +370,7 @@ mod tests {
 
     #[test]
     fn zero_trade_size_returns_error() {
-        let env = Env::default();
+        let env = test_env();
         let mut state = default_fee_state(SCALE / 10);
 
         let result = update_volatility(&env, &mut state, 100, 0, 1_000_000);
@@ -358,7 +379,7 @@ mod tests {
 
     #[test]
     fn zero_total_reserve_returns_error() {
-        let env = Env::default();
+        let env = test_env();
         let mut state = default_fee_state(SCALE / 10);
 
         let result = update_volatility(&env, &mut state, 100, 1_000, 0);
@@ -369,7 +390,7 @@ mod tests {
 
     #[test]
     fn vol_accumulator_capped_at_max_fee_level() {
-        let env = Env::default();
+        let env = test_env();
         let alpha = SCALE; // 100% — instant replacement
         let mut state = default_fee_state(alpha);
 
@@ -392,7 +413,7 @@ mod tests {
 
     #[test]
     fn alpha_above_scale_returns_error() {
-        let env = Env::default();
+        let env = test_env();
         let mut state = default_fee_state(SCALE + 1);
 
         let result = update_volatility(&env, &mut state, 100, 1_000, 1_000_000);
@@ -401,7 +422,7 @@ mod tests {
 
     #[test]
     fn negative_alpha_returns_error() {
-        let env = Env::default();
+        let env = test_env();
         let mut state = default_fee_state(-1);
 
         let result = update_volatility(&env, &mut state, 100, 1_000, 1_000_000);
@@ -410,7 +431,7 @@ mod tests {
 
     #[test]
     fn alpha_zero_means_no_update() {
-        let env = Env::default();
+        let env = test_env();
         let mut state = default_fee_state(0); // alpha = 0
         state.vol_accumulator = 500;
 
@@ -422,7 +443,7 @@ mod tests {
 
     #[test]
     fn alpha_scale_means_full_replace() {
-        let env = Env::default();
+        let env = test_env();
         let mut state = default_fee_state(SCALE); // alpha = SCALE (100 %)
         state.vol_accumulator = 999_999;
 
@@ -466,15 +487,15 @@ mod tests {
 
     #[test]
     fn fee_ramps_to_max_then_decays_to_baseline_over_quiet_ledgers() {
-        let env = Env::default();
+        let env = test_env();
         let alpha = SCALE / 10;
         let mut state = default_fee_state(alpha);
         state.decay_threshold_blocks = 1;
         state.cooldown_divisor = 2;
         state.stale_threshold = 1;
-        state.last_fee_update = 0;
+        state.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64;
 
-        // Sustained volume ramps the fee to max (timestamp stays 0).
+        // Sustained volume ramps the fee to max.
         for _ in 0..50 {
             update_volatility(&env, &mut state, 10_000, 1_000_000, 1_000_000)
                 .unwrap();
@@ -489,7 +510,8 @@ mod tests {
         // fee returns to baseline.
         let mut fee = compute_fee_bps(&state);
         for ledger in 1..=200 {
-            decay_stale_ema(&env, &mut state, ledger);
+            env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + ledger);
+            decay_stale_ema(&env, &mut state);
             fee = compute_fee_bps(&state);
             if fee <= state.baseline_fee_bps {
                 break;

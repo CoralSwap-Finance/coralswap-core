@@ -215,7 +215,7 @@ impl Pair {
             max_fee_bps: 100,
             ramp_up_multiplier: 2,
             cooldown_divisor: 2,
-            last_fee_update: 0,
+            last_fee_update_ledger: env.ledger().sequence() as u64,
             decay_threshold_blocks: 100,
             stale_threshold: DEFAULT_STALE_LEDGER_THRESHOLD,
         };
@@ -380,7 +380,10 @@ impl Pair {
 
         // ── 1. Load state ────────────────────────────────────────────────────
         let state = get_pair_state(&env).ok_or(PairError::NotInitialized)?;
-        let fee_state = get_fee_state(&env).ok_or(PairError::NotInitialized)?;
+        let fee_state = dynamic_fee::effective_fee_state(
+            &env,
+            &get_fee_state(&env).ok_or(PairError::NotInitialized)?,
+        );
 
         // A paused LP token must not be able to accept deposits (issue #313).
         // Checked before the swap and the transfer, so no user funds move.
@@ -787,6 +790,7 @@ impl Pair {
         let reserve_unwanted_post_burn =
             reserve_unwanted.checked_sub(share_unwanted).ok_or(PairError::Overflow)?;
 
+        let fee_state = dynamic_fee::effective_fee_state(&env, &fee_state);
         let fee_bps = dynamic_fee::compute_fee_bps(&fee_state);
 
         // Same quote math as swaps and the router (shared implementation).
@@ -944,7 +948,7 @@ impl Pair {
     /// Returns the current dynamic fee in basis points.
     pub fn get_current_fee_bps(env: Env) -> u32 {
         match get_fee_state(&env) {
-            Some(fs) => compute_fee_bps(&fs),
+            Some(fs) => compute_fee_bps(&dynamic_fee::effective_fee_state(&env, &fs)),
             None => 30,
         }
     }
@@ -963,7 +967,10 @@ impl Pair {
     /// to the dynamic fee, matching the swap execution logic.
     pub fn get_effective_fee_bps(env: Env) -> Result<(u32, bool), PairError> {
         let state = get_pair_state(&env).ok_or(PairError::NotInitialized)?;
-        let fee_state = get_fee_state(&env).ok_or(PairError::NotInitialized)?;
+        let fee_state = dynamic_fee::effective_fee_state(
+            &env,
+            &get_fee_state(&env).ok_or(PairError::NotInitialized)?,
+        );
 
         let dynamic_fee_bps = dynamic_fee::compute_fee_bps(&fee_state);
         let contract_address = env.current_contract_address();
@@ -978,7 +985,10 @@ impl Pair {
     /// Returns the fee configuration together with the fee model version so
     /// clients can interpret the values without off-chain config.
     pub fn get_fee_state(env: Env) -> Result<FeeStateView, PairError> {
-        let fee_state = get_fee_state(&env).ok_or(PairError::NotInitialized)?;
+        let fee_state = dynamic_fee::effective_fee_state(
+            &env,
+            &get_fee_state(&env).ok_or(PairError::NotInitialized)?,
+        );
         Ok(FeeStateView {
             fee_model_version: FEE_MODEL_VERSION,
             current_fee_bps: compute_fee_bps(&fee_state),
@@ -1069,7 +1079,7 @@ impl Pair {
         let reserve_a_before = pair.reserve_a;
         let reserve_b_before = pair.reserve_b;
 
-        dynamic_fee::decay_stale_ema(env, &mut fee_state);
+        fee_state = dynamic_fee::effective_fee_state(env, &fee_state);
         let dynamic_fee_bps = dynamic_fee::compute_fee_bps(&fee_state);
 
         // Per-pair fee override (issue #132): if the factory has an override
@@ -1283,12 +1293,13 @@ impl Pair {
     // Admin: Configure Dynamic Fee Parameters
     // ─────────────────────────────────────────────────────────────────────────
 
-    /// Sets the EMA staleness decay threshold (in ledgers).
+    /// Sets the idle-ledger delay before EMA decay begins.
     ///
     /// The dynamic fee engine begins exponential time-based decay of the
     /// volatility accumulator when a pool has been idle (no swaps) for this
-    /// many ledgers. This prevents idle pools from perpetually charging
-    /// inflated fees based on stale historical volatility.
+    /// many ledgers. `decay_threshold_blocks` determines the total idle ledgers
+    /// per exponential decay step, including this delay; the factory setter
+    /// only configures the initial idle delay.
     ///
     /// # Authorization
     /// This function requires authorization from the factory's admin signers.

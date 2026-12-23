@@ -1,11 +1,26 @@
 use crate::dynamic_fee::{
-    compute_fee_bps, decay_stale_ema, update_volatility, DEFAULT_STALE_LEDGER_THRESHOLD,
+    compute_fee_bps, decay_stale_ema, effective_fee_state, update_volatility,
+    DEFAULT_STALE_LEDGER_THRESHOLD,
 };
-use crate::storage::FeeState;
-use soroban_sdk::{testutils::Ledger, Env};
+use crate::storage::{FeeState, LegacyFeeState};
+use soroban_sdk::{
+    testutils::{Address as _, Events as _, Ledger as _},
+    xdr::{ContractEventBody, ScVal},
+    Address, Env, String,
+};
+use proptest::prelude::*;
 
 #[allow(dead_code)]
 const SCALE: i128 = 100_000_000_000_000; // 1e14
+const TEST_LEDGER_SEQUENCE: u32 = 55_000_000;
+const TEST_LEDGER_TIMESTAMP: u64 = 1_760_000_000;
+
+fn fee_test_env() -> Env {
+    let env = Env::default();
+    env.ledger().set_timestamp(TEST_LEDGER_TIMESTAMP);
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE);
+    env
+}
 
 fn default_fee_state() -> FeeState {
     FeeState {
@@ -16,7 +31,7 @@ fn default_fee_state() -> FeeState {
         max_fee_bps: 100,
         ramp_up_multiplier: 2,
         cooldown_divisor: 2,
-        last_fee_update: 0,
+        last_fee_update_ledger: TEST_LEDGER_SEQUENCE as u64,
         decay_threshold_blocks: 100,
         stale_threshold: DEFAULT_STALE_LEDGER_THRESHOLD,
     }
@@ -28,7 +43,7 @@ fn default_fee_state() -> FeeState {
 
 #[test]
 fn test_update_volatility_zero_reserve_returns_error() {
-    let env = Env::default();
+    let env = fee_test_env();
     let mut fee_state = default_fee_state();
 
     assert!(update_volatility(&env, &mut fee_state, 1000, 100, 0).is_err());
@@ -39,7 +54,7 @@ fn test_update_volatility_zero_reserve_returns_error() {
 
 #[test]
 fn test_update_volatility_increases_accumulator() {
-    let env = Env::default();
+    let env = fee_test_env();
     let mut fee_state = default_fee_state();
 
     let price_delta = 1_000_000_000_000; // 0.01 * SCALE
@@ -54,7 +69,7 @@ fn test_update_volatility_increases_accumulator() {
 
 #[test]
 fn test_update_volatility_small_trade_has_less_impact() {
-    let env = Env::default();
+    let env = fee_test_env();
     let mut fee_state_small = default_fee_state();
     let mut fee_state_large = default_fee_state();
 
@@ -73,7 +88,7 @@ fn test_update_volatility_small_trade_has_less_impact() {
 
 #[test]
 fn test_update_volatility_ema_smoothing() {
-    let env = Env::default();
+    let env = fee_test_env();
     let mut fee_state = default_fee_state();
 
     let price_delta = 1_000_000_000_000;
@@ -95,7 +110,7 @@ fn test_update_volatility_ema_smoothing() {
 
 #[test]
 fn test_update_volatility_prevents_manipulation_by_tiny_trades() {
-    let env = Env::default();
+    let env = fee_test_env();
     let mut fee_state = default_fee_state();
 
     let price_delta = 10_000_000_000_000; // Large price delta
@@ -179,33 +194,33 @@ fn test_compute_fee_bps_linear_interpolation() {
 
 #[test]
 fn test_decay_no_decay_before_threshold() {
-    let env = Env::default();
-    env.ledger().set_sequence_number(1000);
+    let env = fee_test_env();
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 1000);
 
     let mut fee_state = default_fee_state();
     fee_state.vol_accumulator = 1_000_000_000_000;
-    fee_state.last_fee_update = 500; // 500 blocks ago
+    fee_state.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64 + 500; // 500 blocks ago
     fee_state.decay_threshold_blocks = 1000; // Threshold not reached
 
     let initial_vol = fee_state.vol_accumulator;
-    let initial_update = fee_state.last_fee_update;
+    let initial_update = fee_state.last_fee_update_ledger;
 
     decay_stale_ema(&env, &mut fee_state);
 
     // Should not decay yet
     assert_eq!(fee_state.vol_accumulator, initial_vol);
-    // Timestamp should NOT be updated when no decay occurs
-    assert_eq!(fee_state.last_fee_update, initial_update);
+    // The ledger clock should not be updated when no decay occurs.
+    assert_eq!(fee_state.last_fee_update_ledger, initial_update);
 }
 
 #[test]
-fn test_decay_no_decay_at_exact_threshold() {
-    let env = Env::default();
-    env.ledger().set_sequence_number(2000);
+fn test_decay_after_full_decay_period() {
+    let env = fee_test_env();
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 2000);
 
     let mut fee_state = default_fee_state();
     fee_state.vol_accumulator = 1_000_000_000_000;
-    fee_state.last_fee_update = 500; // 1500 blocks ago
+    fee_state.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64 + 500; // 1500 blocks ago
     fee_state.decay_threshold_blocks = 1000; // Threshold exceeded
 
     let initial_vol = fee_state.vol_accumulator;
@@ -218,13 +233,13 @@ fn test_decay_no_decay_at_exact_threshold() {
 
 #[test]
 fn test_decay_single_period_exact() {
-    let env = Env::default();
+    let env = fee_test_env();
     // Elapsed = 1001, just past threshold
-    env.ledger().set_sequence_number(1501);
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 1501);
 
     let mut fee_state = default_fee_state();
     fee_state.vol_accumulator = 1_000_000_000_000;
-    fee_state.last_fee_update = 500; // elapsed = 1001
+    fee_state.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64 + 500; // elapsed = 1001
     fee_state.decay_threshold_blocks = 1000;
     fee_state.cooldown_divisor = 2;
 
@@ -236,12 +251,12 @@ fn test_decay_single_period_exact() {
 
 #[test]
 fn test_decay_multi_period_compounding() {
-    let env = Env::default();
-    env.ledger().set_sequence_number(4001);
+    let env = fee_test_env();
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 4001);
 
     let mut fee_state = default_fee_state();
     fee_state.vol_accumulator = 8_000_000_000_000;
-    fee_state.last_fee_update = 0; // elapsed = 4001
+    fee_state.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64; // elapsed = 4001
     fee_state.decay_threshold_blocks = 1000;
     fee_state.cooldown_divisor = 2;
 
@@ -254,12 +269,12 @@ fn test_decay_multi_period_compounding() {
 
 #[test]
 fn test_decay_multi_period_divisor_3() {
-    let env = Env::default();
-    env.ledger().set_sequence_number(3001);
+    let env = fee_test_env();
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 3001);
 
     let mut fee_state = default_fee_state();
     fee_state.vol_accumulator = 27_000_000_000_000;
-    fee_state.last_fee_update = 0;
+    fee_state.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64;
     fee_state.decay_threshold_blocks = 1000;
     fee_state.cooldown_divisor = 3;
 
@@ -272,12 +287,12 @@ fn test_decay_multi_period_divisor_3() {
 
 #[test]
 fn test_decay_accumulator_never_negative() {
-    let env = Env::default();
-    env.ledger().set_sequence_number(100_000);
+    let env = fee_test_env();
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 100_000);
 
     let mut fee_state = default_fee_state();
     fee_state.vol_accumulator = 1; // Tiny value
-    fee_state.last_fee_update = 0;
+    fee_state.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64;
     fee_state.decay_threshold_blocks = 1000;
     fee_state.cooldown_divisor = 2;
 
@@ -289,12 +304,12 @@ fn test_decay_accumulator_never_negative() {
 
 #[test]
 fn test_decay_zero_accumulator_unchanged() {
-    let env = Env::default();
-    env.ledger().set_sequence_number(5000);
+    let env = fee_test_env();
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 5000);
 
     let mut fee_state = default_fee_state();
     fee_state.vol_accumulator = 0;
-    fee_state.last_fee_update = 0;
+    fee_state.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64;
     fee_state.decay_threshold_blocks = 1000;
 
     decay_stale_ema(&env, &mut fee_state);
@@ -304,33 +319,33 @@ fn test_decay_zero_accumulator_unchanged() {
 }
 
 #[test]
-fn test_decay_updates_timestamp() {
-    let env = Env::default();
-    let current_ledger: u32 = 3000;
+fn test_update_volatility_stores_ledger_sequence() {
+    let env = fee_test_env();
+    let current_ledger = TEST_LEDGER_SEQUENCE + 3_000;
     env.ledger().set_sequence_number(current_ledger);
 
     let mut fee_state = default_fee_state();
     fee_state.vol_accumulator = 1_000_000_000_000;
-    fee_state.last_fee_update = 500;
+    fee_state.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64 + 500;
     fee_state.decay_threshold_blocks = 1000;
 
     decay_stale_ema(&env, &mut fee_state);
 
-    // Timestamp should be updated
-    assert_eq!(fee_state.last_fee_update, current_ledger as u64);
+    // The ledger sequence, not Unix time, is stored.
+    assert_eq!(fee_state.last_fee_update_ledger, current_ledger as u64);
 }
 
 #[test]
 fn test_decay_prevents_redecay_same_block() {
-    let env = Env::default();
+    let env = fee_test_env();
 
     let mut fee_state = default_fee_state();
     fee_state.vol_accumulator = 10_000_000_000_000;
-    fee_state.last_fee_update = 0;
+    fee_state.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64;
     fee_state.decay_threshold_blocks = 1000;
 
     // Simulate long idle period
-    env.ledger().set_sequence_number(20000);
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 20000);
 
     decay_stale_ema(&env, &mut fee_state);
 
@@ -340,13 +355,13 @@ fn test_decay_prevents_redecay_same_block() {
 
 #[test]
 fn test_decay_caps_at_max_periods() {
-    let env = Env::default();
+    let env = fee_test_env();
     // Enormous elapsed: would be 1_000_000 periods uncapped
-    env.ledger().set_sequence_number(1_000_001_000);
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 1_000_001_000);
 
     let mut fee_state = default_fee_state();
     fee_state.vol_accumulator = i128::MAX; // Huge value
-    fee_state.last_fee_update = 0;
+    fee_state.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64;
     fee_state.decay_threshold_blocks = 1000;
     fee_state.cooldown_divisor = 2;
 
@@ -360,7 +375,7 @@ fn test_decay_caps_at_max_periods() {
 
 #[test]
 fn test_large_trade_increases_fee() {
-    let env = Env::default();
+    let env = fee_test_env();
     let mut fee_state = default_fee_state();
 
     let initial_fee = compute_fee_bps(&fee_state);
@@ -380,7 +395,7 @@ fn test_large_trade_increases_fee() {
 
 #[test]
 fn test_multiple_trades_accumulate_volatility() {
-    let env = Env::default();
+    let env = fee_test_env();
     let mut fee_state = default_fee_state();
 
     let price_delta = 1_000_000_000_000;
@@ -400,7 +415,7 @@ fn test_multiple_trades_accumulate_volatility() {
 
 #[test]
 fn test_fee_stays_within_bounds_under_extreme_conditions() {
-    let env = Env::default();
+    let env = fee_test_env();
     let mut fee_state = default_fee_state();
 
     // Extreme volatility updates
@@ -572,7 +587,7 @@ fn test_swap_updates_volatility_accumulator() {
     use mock_token_for_volatility_test::{MockToken, MockTokenClient};
     use soroban_sdk::{testutils::Address as _, Address, Env, String};
 
-    let env = Env::default();
+    let env = fee_test_env();
     // BLANKET MOCK (issue #314): dynamic fee arithmetic, not authorization.
     // Guards are covered by the per-contract `auth_matrix` module.
     env.mock_all_auths_allowing_non_root_auth();
@@ -663,7 +678,7 @@ fn test_multiple_swaps_accumulate_volatility() {
     use mock_token_for_volatility_test::{MockToken, MockTokenClient};
     use soroban_sdk::{testutils::Address as _, Address, Env, String};
 
-    let env = Env::default();
+    let env = fee_test_env();
     // BLANKET MOCK (issue #314): dynamic fee arithmetic, not authorization.
     // Guards are covered by the per-contract `auth_matrix` module.
     env.mock_all_auths_allowing_non_root_auth();
@@ -733,6 +748,141 @@ fn test_multiple_swaps_accumulate_volatility() {
     );
 }
 
+#[test]
+fn current_fee_after_idle_matches_fee_charged_by_next_swap() {
+    use crate::{Pair, PairClient};
+    use coralswap_lp_token::{LpToken, LpTokenClient};
+    use mock_token_for_volatility_test::{MockToken, MockTokenClient};
+
+    let env = fee_test_env();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let token_a_id = env.register(MockToken, ());
+    let token_b_id = env.register(MockToken, ());
+    let lp_id = env.register(LpToken, ());
+    let pair_id = env.register(Pair, ());
+    let token_a = MockTokenClient::new(&env, &token_a_id);
+    let token_b = MockTokenClient::new(&env, &token_b_id);
+    let lp = LpTokenClient::new(&env, &lp_id);
+    let pair = PairClient::new(&env, &pair_id);
+    let admin = Address::generate(&env);
+    let factory = Address::generate(&env);
+    let user = Address::generate(&env);
+
+    lp.initialize(
+        &admin,
+        &7,
+        &String::from_str(&env, "Coral LP"),
+        &String::from_str(&env, "CLP"),
+    );
+    pair.initialize(&factory, &token_a_id, &token_b_id, &lp_id);
+    token_a.mint(&user, &1_000_000);
+    token_b.mint(&user, &1_000_000);
+    token_a.transfer(&user, &pair_id, &1_000_000);
+    token_b.transfer(&user, &pair_id, &1_000_000);
+    pair.mint(&user);
+
+    env.as_contract(&pair_id, || {
+        let mut state = crate::storage::get_fee_state(&env).unwrap();
+        update_volatility(
+            &env,
+            &mut state,
+            5_600_000_000_000,
+            1_000_000,
+            1_000_000,
+        )
+        .unwrap();
+        assert_eq!(compute_fee_bps(&state), 86);
+        assert_eq!(
+            state.last_fee_update_ledger,
+            TEST_LEDGER_SEQUENCE as u64
+        );
+        crate::storage::set_fee_state(&env, &state);
+    });
+
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 100_000);
+    let quoted_fee = pair.get_current_fee_bps();
+    assert_eq!(quoted_fee, 30);
+
+    token_a.transfer(&user, &pair_id, &100_000);
+    pair.swap(&0, &50_000, &user);
+
+    let events = env.events().all();
+    let swap_event = events.events().last().expect("swap event should be emitted");
+    let ContractEventBody::V0(event_body) = &swap_event.body;
+    let ScVal::Vec(Some(data)) = &event_body.data else {
+        panic!("swap event data should be a vector");
+    };
+    let data = data.0.as_vec();
+    assert_eq!(data.len(), 6);
+    assert!(matches!(
+        &data[4],
+        ScVal::U32(fee) if *fee == quoted_fee
+    ));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 1_000, ..ProptestConfig::default() })]
+
+    #[test]
+    fn fee_is_monotonic_and_clamped_over_idle_durations(
+        idle_a in 0u32..=1_000_000,
+        idle_delta in 0u32..=1_000_000,
+    ) {
+        let env = fee_test_env();
+        let state = FeeState {
+            vol_accumulator: 10_000_000_000_000,
+            ..default_fee_state()
+        };
+
+        env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + idle_a);
+        let after_a = effective_fee_state(&env, &state);
+        let fee_a = compute_fee_bps(&after_a);
+
+        env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + idle_a + idle_delta);
+        let after_b = effective_fee_state(&env, &state);
+        let fee_b = compute_fee_bps(&after_b);
+
+        prop_assert!(fee_b <= fee_a);
+        prop_assert!(fee_b >= state.min_fee_bps);
+        prop_assert_eq!(state.last_fee_update_ledger, TEST_LEDGER_SEQUENCE as u64);
+        prop_assert_eq!(state.vol_accumulator, 10_000_000_000_000);
+    }
+}
+
+#[test]
+fn legacy_timestamp_is_reset_to_current_ledger_on_first_read() {
+    let env = fee_test_env();
+    let pair_id = env.register(crate::Pair, ());
+    let legacy = LegacyFeeState {
+        vol_accumulator: 123,
+        ema_alpha: SCALE / 20,
+        baseline_fee_bps: 30,
+        min_fee_bps: 5,
+        max_fee_bps: 100,
+        ramp_up_multiplier: 2,
+        cooldown_divisor: 2,
+        last_fee_update: TEST_LEDGER_TIMESTAMP,
+        decay_threshold_blocks: 100,
+        stale_threshold: DEFAULT_STALE_LEDGER_THRESHOLD,
+    };
+
+    let migrated = env.as_contract(&pair_id, || {
+        env.storage().instance().set(&crate::storage::DataKey::FeeState, &legacy);
+        let migrated = crate::storage::get_fee_state(&env).unwrap();
+        migrated
+    });
+    assert_eq!(
+        migrated.last_fee_update_ledger,
+        TEST_LEDGER_SEQUENCE as u64
+    );
+    assert_eq!(migrated.vol_accumulator, legacy.vol_accumulator);
+
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 50);
+    let read_again = env.as_contract(&pair_id, || crate::storage::get_fee_state(&env).unwrap());
+    assert_eq!(read_again.last_fee_update_ledger, TEST_LEDGER_SEQUENCE as u64);
+}
+
 // ============================================================================
 // set_stale_threshold Tests
 // ============================================================================
@@ -743,37 +893,36 @@ fn test_default_fee_state_has_correct_stale_threshold() {
 
     assert_eq!(fee_state.stale_threshold, DEFAULT_STALE_LEDGER_THRESHOLD);
     assert_eq!(fee_state.stale_threshold, 100);
+    assert_eq!(fee_state.decay_threshold_blocks, 100);
 }
 
 #[test]
 fn test_decay_uses_configurable_stale_threshold() {
-    let env = Env::default();
-    env.ledger().set_sequence_number(200);
+    let env = fee_test_env();
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 200);
 
     let mut fee_state = default_fee_state();
     fee_state.vol_accumulator = 1_000_000_000_000;
-    fee_state.last_fee_update = 0;
+    fee_state.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64;
     fee_state.stale_threshold = 150; // Set to 150
-    fee_state.decay_threshold_blocks = 100; // Should be ignored in favor of stale_threshold
+    fee_state.decay_threshold_blocks = 100; // One division per 100 total idle ledgers.
 
     let initial_vol = fee_state.vol_accumulator;
 
     decay_stale_ema(&env, &mut fee_state);
 
-    // No decay yet because 200 < 150 + 0 is false but 200 > 150 is true.
-    // Actually: current_ledger (200) > last_fee_update (0) + stale_threshold (150)
-    // 200 > 150? Yes, so decay should happen.
-    assert!(fee_state.vol_accumulator < initial_vol);
+    // At 200 idle ledgers, two 100-ledger decay periods have elapsed.
+    assert_eq!(fee_state.vol_accumulator, initial_vol / 4);
 }
 
 #[test]
 fn test_decay_does_not_trigger_before_stale_threshold() {
-    let env = Env::default();
-    env.ledger().set_sequence_number(100);
+    let env = fee_test_env();
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 100);
 
     let mut fee_state = default_fee_state();
     fee_state.vol_accumulator = 1_000_000_000_000;
-    fee_state.last_fee_update = 0;
+    fee_state.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64;
     fee_state.stale_threshold = 500; // High threshold
 
     let initial_vol = fee_state.vol_accumulator;
@@ -786,20 +935,20 @@ fn test_decay_does_not_trigger_before_stale_threshold() {
 
 #[test]
 fn test_low_stale_threshold_causes_faster_decay() {
-    let env = Env::default();
-    env.ledger().set_sequence_number(200);
+    let env = fee_test_env();
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 200);
 
     // Pool with low threshold (5 ledgers)
     let mut fee_state_low = default_fee_state();
     fee_state_low.vol_accumulator = 1_000_000_000_000;
-    fee_state_low.last_fee_update = 0;
+    fee_state_low.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64;
     fee_state_low.stale_threshold = 5;
     fee_state_low.cooldown_divisor = 2;
 
     // Pool with high threshold (1000 ledgers)
     let mut fee_state_high = default_fee_state();
     fee_state_high.vol_accumulator = 1_000_000_000_000;
-    fee_state_high.last_fee_update = 0;
+    fee_state_high.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64;
     fee_state_high.stale_threshold = 1000;
     fee_state_high.cooldown_divisor = 2;
 
@@ -813,12 +962,12 @@ fn test_low_stale_threshold_causes_faster_decay() {
 
 #[test]
 fn test_high_stale_threshold_prevents_decay() {
-    let env = Env::default();
-    env.ledger().set_sequence_number(500);
+    let env = fee_test_env();
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 500);
 
     let mut fee_state = default_fee_state();
     fee_state.vol_accumulator = 1_000_000_000_000;
-    fee_state.last_fee_update = 0;
+    fee_state.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64;
     fee_state.stale_threshold = 1000; // Requires 1000+ ledgers
 
     let initial_vol = fee_state.vol_accumulator;
@@ -831,19 +980,19 @@ fn test_high_stale_threshold_prevents_decay() {
 
 #[test]
 fn test_two_pools_different_thresholds_decay_independently() {
-    let env = Env::default();
-    env.ledger().set_sequence_number(300);
+    let env = fee_test_env();
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 300);
 
     // Pool A: threshold = 100
     let mut pool_a = default_fee_state();
     pool_a.vol_accumulator = 1_000_000_000_000;
-    pool_a.last_fee_update = 0;
+    pool_a.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64;
     pool_a.stale_threshold = 100;
 
     // Pool B: threshold = 500
     let mut pool_b = default_fee_state();
     pool_b.vol_accumulator = 1_000_000_000_000;
-    pool_b.last_fee_update = 0;
+    pool_b.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64;
     pool_b.stale_threshold = 500;
 
     decay_stale_ema(&env, &mut pool_a);
@@ -857,12 +1006,12 @@ fn test_two_pools_different_thresholds_decay_independently() {
 
 #[test]
 fn test_stale_threshold_boundary_1() {
-    let env = Env::default();
-    env.ledger().set_sequence_number(2);
+    let env = fee_test_env();
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 2);
 
     let mut fee_state = default_fee_state();
     fee_state.vol_accumulator = 1_000_000_000_000;
-    fee_state.last_fee_update = 0;
+    fee_state.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64;
     fee_state.stale_threshold = 1; // Minimum valid threshold
                                    // Isolate the stale_threshold gate from decay_threshold_blocks (a
                                    // separate field governing how many decay periods elapsed time buys) —
@@ -880,12 +1029,12 @@ fn test_stale_threshold_boundary_1() {
 
 #[test]
 fn test_stale_threshold_boundary_100_000() {
-    let env = Env::default();
-    env.ledger().set_sequence_number(100_001);
+    let env = fee_test_env();
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 100_001);
 
     let mut fee_state = default_fee_state();
     fee_state.vol_accumulator = 1_000_000_000_000;
-    fee_state.last_fee_update = 0;
+    fee_state.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64;
     fee_state.stale_threshold = 100_000; // Maximum threshold
 
     let initial_vol = fee_state.vol_accumulator;
@@ -898,12 +1047,12 @@ fn test_stale_threshold_boundary_100_000() {
 
 #[test]
 fn test_stale_threshold_just_before_decay() {
-    let env = Env::default();
-    env.ledger().set_sequence_number(150);
+    let env = fee_test_env();
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 150);
 
     let mut fee_state = default_fee_state();
     fee_state.vol_accumulator = 1_000_000_000_000;
-    fee_state.last_fee_update = 0;
+    fee_state.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64;
     fee_state.stale_threshold = 150; // Same as ledger distance
 
     let initial_vol = fee_state.vol_accumulator;
@@ -916,12 +1065,12 @@ fn test_stale_threshold_just_before_decay() {
 
 #[test]
 fn test_stale_threshold_just_past_decay() {
-    let env = Env::default();
-    env.ledger().set_sequence_number(151);
+    let env = fee_test_env();
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 151);
 
     let mut fee_state = default_fee_state();
     fee_state.vol_accumulator = 1_000_000_000_000;
-    fee_state.last_fee_update = 0;
+    fee_state.last_fee_update_ledger = TEST_LEDGER_SEQUENCE as u64;
     fee_state.stale_threshold = 150;
 
     let initial_vol = fee_state.vol_accumulator;
@@ -934,7 +1083,7 @@ fn test_stale_threshold_just_past_decay() {
 
 #[test]
 fn test_stale_threshold_affects_fee_persistence() {
-    let env = Env::default();
+    let env = fee_test_env();
 
     // Pool with LOW stale threshold: fees decay quickly when idle
     let mut pool_low = default_fee_state();
@@ -951,8 +1100,8 @@ fn test_stale_threshold_affects_fee_persistence() {
     let fee_low_before = compute_fee_bps(&pool_low);
     let fee_high_before = compute_fee_bps(&pool_high);
 
-    // Simulate being idle for 100 blocks
-    env.ledger().set_sequence_number(100);
+    // Simulate being idle for 100 ledgers.
+    env.ledger().set_sequence_number(TEST_LEDGER_SEQUENCE + 100);
     decay_stale_ema(&env, &mut pool_low);
     decay_stale_ema(&env, &mut pool_high);
 
