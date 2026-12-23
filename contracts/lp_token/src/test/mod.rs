@@ -1,11 +1,32 @@
 mod auth_matrix;
 
 use crate::errors::LpTokenError;
-use crate::storage::LpTokenKey;
+use crate::storage::{AllowanceEntry, LpTokenKey};
 use crate::{LpToken, LpTokenClient};
+use soroban_sdk::testutils::storage::Instance as _;
 use soroban_sdk::testutils::storage::Persistent;
 use soroban_sdk::testutils::Ledger as _;
-use soroban_sdk::{testutils::Address as _, Address, Env, String};
+use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, String};
+
+fn instance_ttl(env: &Env, contract_id: &Address) -> u32 {
+    env.as_contract(contract_id, || env.storage().instance().get_ttl())
+}
+
+fn age_instance_below_policy(env: &Env, contract_id: &Address) {
+    let remaining_ttl = instance_ttl(env, contract_id);
+    let target_ttl = coralswap_shared::LP_INSTANCE_TTL_THRESHOLD - 1;
+    assert!(remaining_ttl > target_ttl);
+    let ledgers_to_advance = remaining_ttl - target_ttl;
+    env.ledger().set_sequence_number(env.ledger().sequence() + ledgers_to_advance);
+    assert_eq!(instance_ttl(env, contract_id), target_ttl);
+}
+
+fn assert_instance_refreshed(env: &Env, contract_id: &Address) {
+    assert!(
+        instance_ttl(env, contract_id) >= coralswap_shared::LP_INSTANCE_TTL_EXTEND_TO,
+        "LP instance TTL must be extended to the shared policy"
+    );
+}
 
 #[test]
 fn test_approve_rejects_current_ledger_expiration() {
@@ -158,8 +179,10 @@ fn test_write_balance_extends_ttl() {
     let balance_key = LpTokenKey::Balance(recipient.clone());
     env.as_contract(&contract_id, || {
         let ttl = env.storage().persistent().get_ttl(&balance_key);
-        // TTL should be at least TTL_THRESHOLD (518_400 ledgers)
-        assert!(ttl >= 518_400, "Balance TTL should be extended on write");
+        assert!(
+            ttl >= coralswap_shared::LP_PERSISTENT_THRESHOLD,
+            "Balance TTL should be extended on write"
+        );
     });
 }
 
@@ -195,8 +218,10 @@ fn test_balance_read_extends_ttl() {
     let balance_key = LpTokenKey::Balance(recipient.clone());
     env.as_contract(&contract_id, || {
         let ttl = env.storage().persistent().get_ttl(&balance_key);
-        // TTL should be at least TTL_THRESHOLD from current ledger
-        assert!(ttl >= 518_400, "Balance TTL should be extended on read");
+        assert!(
+            ttl >= coralswap_shared::LP_PERSISTENT_THRESHOLD,
+            "Balance TTL should be extended on read"
+        );
     });
 }
 
@@ -234,10 +259,14 @@ fn test_nonce_write_extends_ttl() {
     env.as_contract(&contract_id, || {
         // Manually set a nonce to verify the key works
         env.storage().persistent().set(&nonce_key, &1u64);
-        env.storage().persistent().extend_ttl(&nonce_key, 518_400, 1_036_800);
+        env.storage().persistent().extend_ttl(
+            &nonce_key,
+            coralswap_shared::LP_PERSISTENT_THRESHOLD,
+            coralswap_shared::LP_PERSISTENT_EXTEND_TO,
+        );
 
         let ttl = env.storage().persistent().get_ttl(&nonce_key);
-        assert!(ttl >= 518_400, "Nonce TTL should be extendable");
+        assert!(ttl >= coralswap_shared::LP_PERSISTENT_THRESHOLD, "Nonce TTL should be extendable");
     });
 }
 
@@ -274,13 +303,19 @@ fn test_transfer_extends_ttl_for_both_parties() {
         let sender_ttl = env.storage().persistent().get_ttl(&sender_key);
         let receiver_ttl = env.storage().persistent().get_ttl(&receiver_key);
 
-        assert!(sender_ttl >= 518_400, "Sender balance TTL should be extended");
-        assert!(receiver_ttl >= 518_400, "Receiver balance TTL should be extended");
+        assert!(
+            sender_ttl >= coralswap_shared::LP_PERSISTENT_THRESHOLD,
+            "Sender balance TTL should be extended"
+        );
+        assert!(
+            receiver_ttl >= coralswap_shared::LP_PERSISTENT_THRESHOLD,
+            "Receiver balance TTL should be extended"
+        );
     });
 }
 
 #[test]
-fn test_spend_allowance_reextends_ttl_to_declared_deadline() {
+fn test_allowance_at_network_max_ttl_remains_live_after_partial_spend() {
     let env = Env::default();
     // BLANKET MOCK (issue #314): LP token accounting, not authorization.
     // Guards are covered by the per-contract `auth_matrix` module.
@@ -291,28 +326,19 @@ fn test_spend_allowance_reextends_ttl_to_declared_deadline() {
     let spender = Address::generate(&env);
     let receiver = Address::generate(&env);
 
-    // Cap the network max entry TTL below the requested deadline. The
-    // approve-time extension is then clamped, so the storage entry would die
-    // long before the allowance's declared deadline unless a spend re-extends
-    // it (the issue's long-lived partial-allowance scenario).
+    // At the network maximum, the stored TTL must track the declared
+    // expiration and remain usable after a partial spend.
     env.ledger().set_max_entry_ttl(100_000);
 
     let start = env.ledger().sequence();
-    let expiration = start + 150_000;
-
-    env.as_contract(&contract_id, || {
-        env.storage().instance().extend_ttl(100_000, 100_000);
-    });
+    let expiration = start + 100_000;
 
     client.approve(&owner, &spender, &100_i128, &expiration);
 
     let allowance_key = LpTokenKey::Allowance(owner.clone(), spender.clone());
     env.as_contract(&contract_id, || {
         let ttl = env.storage().persistent().get_ttl(&allowance_key);
-        assert!(
-            ttl < expiration - start,
-            "Precondition: approve-time TTL ({ttl}) is capped below the declared deadline"
-        );
+        assert_eq!(ttl, expiration - start);
     });
 
     env.ledger().set_sequence_number(start + 60_000);
@@ -447,4 +473,208 @@ fn test_mint_bounded_total_supply() {
     // The current total is 10^19. Let's verify we can't add more than (10^27 - 10^19)
     let current_supply = client.total_supply();
     assert_eq!(current_supply, 10 * large_mint);
+}
+
+#[test]
+fn test_every_mutating_entrypoint_refreshes_instance_ttl() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_max_entry_ttl(coralswap_shared::LP_INSTANCE_TTL_EXTEND_TO);
+
+    let contract_id = env.register(LpToken, ());
+    let client = LpTokenClient::new(&env, &contract_id);
+    let mut admin = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let spender = Address::generate(&env);
+    let receiver = Address::generate(&env);
+
+    client.initialize(&admin, &7, &String::from_str(&env, "LP"), &String::from_str(&env, "LP"));
+    assert_instance_refreshed(&env, &contract_id);
+
+    age_instance_below_policy(&env, &contract_id);
+    let next_admin = Address::generate(&env);
+    client.admin_transfer(&next_admin);
+    admin = next_admin;
+    assert_instance_refreshed(&env, &contract_id);
+
+    age_instance_below_policy(&env, &contract_id);
+    let next_admin = Address::generate(&env);
+    client.set_admin(&next_admin);
+    admin = next_admin;
+    assert_instance_refreshed(&env, &contract_id);
+
+    age_instance_below_policy(&env, &contract_id);
+    client.pause();
+    assert_instance_refreshed(&env, &contract_id);
+
+    age_instance_below_policy(&env, &contract_id);
+    client.unpause();
+    assert_instance_refreshed(&env, &contract_id);
+
+    age_instance_below_policy(&env, &contract_id);
+    let expiration = env.ledger().sequence() + coralswap_shared::LP_PERSISTENT_EXTEND_TO;
+    client.approve(&owner, &spender, &10, &expiration);
+    assert_instance_refreshed(&env, &contract_id);
+
+    age_instance_below_policy(&env, &contract_id);
+    env.as_contract(&contract_id, || {
+        env.storage().persistent().set(&LpTokenKey::Balance(owner.clone()), &10_i128);
+    });
+    client.transfer(&owner, &receiver, &1);
+    assert_instance_refreshed(&env, &contract_id);
+
+    age_instance_below_policy(&env, &contract_id);
+    let expiration = env.ledger().sequence() + coralswap_shared::LP_PERSISTENT_EXTEND_TO;
+    env.as_contract(&contract_id, || {
+        env.storage().persistent().set(&LpTokenKey::Balance(owner.clone()), &10_i128);
+        env.storage().persistent().set(
+            &LpTokenKey::Allowance(owner.clone(), spender.clone()),
+            &AllowanceEntry { amount: 10, expiration_ledger: expiration },
+        );
+    });
+    client.transfer_from(&spender, &owner, &receiver, &1);
+    assert_instance_refreshed(&env, &contract_id);
+
+    age_instance_below_policy(&env, &contract_id);
+    client.mint(&receiver, &20);
+    assert_instance_refreshed(&env, &contract_id);
+
+    age_instance_below_policy(&env, &contract_id);
+    env.as_contract(&contract_id, || {
+        env.storage().persistent().set(&LpTokenKey::Balance(owner.clone()), &10_i128);
+    });
+    client.burn(&owner, &1);
+    assert_instance_refreshed(&env, &contract_id);
+
+    age_instance_below_policy(&env, &contract_id);
+    let expiration = env.ledger().sequence() + coralswap_shared::LP_PERSISTENT_EXTEND_TO;
+    env.as_contract(&contract_id, || {
+        env.storage().persistent().set(&LpTokenKey::Balance(owner.clone()), &10_i128);
+        env.storage().persistent().set(
+            &LpTokenKey::Allowance(owner.clone(), spender.clone()),
+            &AllowanceEntry { amount: 10, expiration_ledger: expiration },
+        );
+    });
+    client.burn_from(&spender, &owner, &1);
+    assert_instance_refreshed(&env, &contract_id);
+
+    assert_eq!(client.admin(), admin);
+}
+
+#[test]
+fn test_approve_and_permit_reject_expiration_past_max_ttl() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let max_ttl = 100_000;
+    env.ledger().set_max_entry_ttl(max_ttl);
+
+    let contract_id = env.register(LpToken, ());
+    let client = LpTokenClient::new(&env, &contract_id);
+    let owner = Address::generate(&env);
+    let spender = Address::generate(&env);
+    let overlong_expiration = env.ledger().sequence() + max_ttl + 1;
+
+    assert_eq!(
+        client.try_approve(&owner, &spender, &1, &overlong_expiration),
+        Err(Ok(LpTokenError::InvalidExpiration))
+    );
+
+    let signature = BytesN::from_array(&env, &[0; 64]);
+    assert_eq!(
+        client.try_permit(&owner, &spender, &1, &overlong_expiration, &signature),
+        Err(Ok(LpTokenError::InvalidExpiration))
+    );
+}
+
+#[test]
+fn test_permit_state_update_refreshes_instance_ttl() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_max_entry_ttl(coralswap_shared::LP_INSTANCE_TTL_EXTEND_TO);
+
+    let contract_id = env.register(LpToken, ());
+    let client = LpTokenClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let spender = Address::generate(&env);
+    client.initialize(&admin, &7, &String::from_str(&env, "LP"), &String::from_str(&env, "LP"));
+
+    age_instance_below_policy(&env, &contract_id);
+    let deadline = env.ledger().sequence() + coralswap_shared::LP_PERSISTENT_EXTEND_TO;
+    env.as_contract(&contract_id, || {
+        LpToken::apply_permit(&env, &owner, &spender, 10, deadline);
+    });
+
+    assert_instance_refreshed(&env, &contract_id);
+    assert_eq!(client.allowance(&owner, &spender), 10);
+    assert_eq!(client.nonce(&owner), 1);
+}
+
+#[test]
+fn test_monthly_use_keeps_lp_state_live_for_a_year() {
+    const MONTH_LEDGERS: u32 = 30 * 17_280;
+    const YEAR_LEDGERS: u32 = 365 * 17_280;
+
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_max_entry_ttl(coralswap_shared::LP_PERSISTENT_EXTEND_TO);
+
+    let contract_id = env.register(LpToken, ());
+    let client = LpTokenClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let spender = Address::generate(&env);
+    let receiver = Address::generate(&env);
+
+    client.initialize(&admin, &7, &String::from_str(&env, "LP"), &String::from_str(&env, "LP"));
+    client.mint(&owner, &24);
+    let start_ledger = env.ledger().sequence();
+
+    for month in 1..=12 {
+        let current_ledger = start_ledger + month * MONTH_LEDGERS;
+        env.ledger().set_sequence_number(current_ledger);
+        let expiration = current_ledger + coralswap_shared::LP_PERSISTENT_EXTEND_TO;
+
+        client.approve(&owner, &spender, &24, &expiration);
+        client.transfer_from(&spender, &owner, &receiver, &1);
+
+        assert_eq!(client.balance(&owner), 24 - month as i128);
+        assert_eq!(client.allowance(&owner, &spender), 23);
+
+        let (instance_ttl, owner_ttl, receiver_ttl, allowance_ttl) =
+            env.as_contract(&contract_id, || {
+                (
+                    env.storage().instance().get_ttl(),
+                    env.storage().persistent().get_ttl(&LpTokenKey::Balance(owner.clone())),
+                    env.storage().persistent().get_ttl(&LpTokenKey::Balance(receiver.clone())),
+                    env.storage().persistent().get_ttl(&LpTokenKey::Allowance(
+                        owner.clone(),
+                        spender.clone(),
+                    )),
+                )
+            });
+        assert!(instance_ttl >= coralswap_shared::LP_INSTANCE_TTL_EXTEND_TO);
+        assert!(owner_ttl >= coralswap_shared::LP_PERSISTENT_THRESHOLD);
+        assert!(receiver_ttl >= coralswap_shared::LP_PERSISTENT_THRESHOLD);
+        assert!(allowance_ttl >= coralswap_shared::LP_PERSISTENT_THRESHOLD);
+    }
+
+    env.ledger().set_sequence_number(start_ledger + YEAR_LEDGERS);
+    assert!(instance_ttl(&env, &contract_id) > 0);
+    let (owner_ttl, receiver_ttl, allowance_ttl) = env.as_contract(&contract_id, || {
+        (
+            env.storage().persistent().get_ttl(&LpTokenKey::Balance(owner.clone())),
+            env.storage().persistent().get_ttl(&LpTokenKey::Balance(receiver.clone())),
+            env.storage().persistent().get_ttl(&LpTokenKey::Allowance(
+                owner.clone(),
+                spender.clone(),
+            )),
+        )
+    });
+    assert!(owner_ttl > 0);
+    assert!(receiver_ttl > 0);
+    assert!(allowance_ttl > 0);
+    assert_eq!(client.balance(&owner), 12);
+    assert_eq!(client.balance(&receiver), 12);
+    assert_eq!(client.allowance(&owner, &spender), 23);
 }

@@ -19,7 +19,8 @@ times (cadence math is documented in the shared crate).
 | `INSTANCE_TTL_THRESHOLD` / `INSTANCE_TTL_EXTEND_TO` | pair + router instance storage | 3.5 days (60_480 ledgers) | 7 days (120_960 ledgers) |
 | `FACTORY_INSTANCE_THRESHOLD` / `FACTORY_INSTANCE_BUMP_AMOUNT` | factory instance storage | 1 day (17_280) | 30 days (518_400) |
 | `REENTRANCY_TTL_THRESHOLD` / `REENTRANCY_TTL_EXTEND_TO` | pair reentrancy-lock flips | 5_000 ledgers | 7 days (120_960) |
-| `LP_PERSISTENT_THRESHOLD` / `LP_PERSISTENT_EXTEND_TO` | LP-token persistent entries (balances, allowances, nonces) | 30 days (518_400) | 60 days (1_036_800) |
+| `LP_INSTANCE_TTL_THRESHOLD` / `LP_INSTANCE_TTL_EXTEND_TO` | LP-token instance storage | 35 days (604_800) | 60 days (1_036_800) |
+| `LP_PERSISTENT_THRESHOLD` / `LP_PERSISTENT_EXTEND_TO` | LP-token persistent entries (balances, allowances, nonces) | 35 days (604_800) | 60 days (1_036_800) |
 
 ## Storage map by contract
 
@@ -62,24 +63,29 @@ and simply return `None` / defaults if storage is gone.
 
 | Entry | Type | Written by | Refresh point |
 |---|---|---|---|
-| balances (`Balance(owner)`) | **persistent** | `mint`, `burn`, `transfer` | every write (`LP_PERSISTENT_THRESHOLD`/`EXTEND_TO`) — balances MUST survive idle wallets |
-| allowances (`Allowance(from, spender)`) | **persistent** | `approve` | `approve` (extended to the requested expiration ledger) |
-| permit nonces | **persistent** | `permit` | `permit` |
-| admin / metadata / pause config | instance | `initialize`, admin setters | write paths |
+| balances (`Balance(owner)`) | **persistent** | `mint`, `burn`, `transfer` | every balance write (`LP_PERSISTENT_THRESHOLD`/`EXTEND_TO`) — balances MUST survive idle wallets |
+| allowances (`Allowance(from, spender)`) | **persistent** | `approve`, `permit`, `transfer_from`, `burn_from` | approval writes use the requested expiration ledger; spending refreshes a remaining allowance to that ledger |
+| permit nonces | **persistent** | `permit` | `permit` (`LP_PERSISTENT_THRESHOLD`/`EXTEND_TO`) |
+| admin / metadata / total supply / pause config | instance | `initialize`, admin setters, `pause`, `unpause`, `mint`, `burn`, `burn_from` | every mutating entry point (`initialize`, admin setters, pause controls, `approve`, `permit`, transfers, mint, and burns) calls `extend_lp_instance_ttl` |
 
-Persistent balances deliberately outlive instance storage: an LP holder who
-never transacts again must still find their balance after 30 days. The
-60-day extend-to window means an entry touched once every ~2 months is
-effectively immortal.
+The LP instance and persistent thresholds are 35 days, intentionally above a
+30-day monthly-use interval. Every successful mutating LP-token entry point
+refreshes the instance to 60 days when its remaining TTL falls below 35 days.
+Persistent balance writes use the same threshold/extend-to window; a monthly
+transfer refreshes both sides. Allowance expirations and permit deadlines are
+limited to `current_ledger + env.storage().max_ttl()`, so a live authorization
+never claims a lifetime beyond the network's maximum entry TTL. With monthly
+use, instance state, active balances, and refreshed allowances remain live
+through a year of ledger advancement.
 
 ## The contract (rules other teams must follow)
 
 1. **Every `storage().set` pairs with an `extend_ttl` call** on the same
    entry (or a documented group extension covering it) in the same
-   call path. Instance writes inside the four core contracts pair with
+   call path. Instance writes inside the core contracts pair with
    `coralswap_shared::extend_instance_ttl` / `extend_factory_instance_ttl` /
-   `extend_reentrancy_ttl`; LP persistent writes pair with the
-   `LP_PERSISTENT_*` policy.
+   `extend_reentrancy_ttl` / `extend_lp_instance_ttl`; LP persistent writes
+   pair with the `LP_PERSISTENT_*` policy.
 2. **Choose the storage type deliberately**: per-contract configuration and
    hot state → instance; user-owned assets/authorizations that must outlive
    idle periods → persistent.
