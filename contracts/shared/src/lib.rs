@@ -25,7 +25,7 @@
 //! it stores the pair registry.
 
 use ethnum::U256;
-use soroban_sdk::{xdr::ToXdr, Address, Bytes, Env, String};
+use soroban_sdk::{contracttype, xdr::ToXdr, Address, Bytes, Env, String};
 
 // ─────────────────────────────────────────────
 // LP metadata defaults & derivation (issues #392, #396)
@@ -395,4 +395,27 @@ mod quote_input_amount_tests {
             Err(QuoteError::Overflow)
         );
     }
+}
+
+/// A partial update of a pair's dynamic-fee parameters (issue #327).
+///
+/// Each field is optional: `None` leaves that parameter as it is, so governance
+/// can change one value or several in the same call. Several at once is the
+/// only way to move the bounds past each other (for example raising `min` above
+/// the old `baseline`), because the pair validates `min <= baseline <= max`
+/// on the *resulting* set, not on each field in isolation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeParamsUpdate {
+    /// Fee charged at zero volatility, in bps.
+    pub baseline_fee_bps: Option<u32>,
+    /// Floor the dynamic fee never goes below, in bps.
+    pub min_fee_bps: Option<u32>,
+    /// Ceiling the dynamic fee never exceeds, in bps.
+    pub max_fee_bps: Option<u32>,
+    /// How fast volatility pushes the fee up.
+    pub ramp_up_multiplier: Option<u32>,
+    /// How fast the volatility accumulator decays when the pool is quiet. Must
+    /// be at least 1: it is a divisor.
+    pub cooldown_divisor: Option<u32>,
 }

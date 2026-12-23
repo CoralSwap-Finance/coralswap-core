@@ -2,9 +2,9 @@
 //!
 //! Quorum is a strict majority of the *registered* signer set: `> n / 2`, i.e.
 //! `n / 2 + 1`. For each of `pause`, `unpause`, `freeze_pair`, `unfreeze_pair`,
-//! `propose_upgrade` and `cancel_upgrade` these tests cover: the full set, a
-//! majority, exactly the threshold, one below the threshold, duplicated
-//! signatures, and unregistered addresses used as padding.
+//! `propose_upgrade`, `cancel_upgrade` and `set_pair_fee_params` these tests cover: the
+//! full set, a majority, exactly the threshold, one below the threshold,
+//! duplicated signatures, and unregistered addresses used as padding.
 
 #![cfg(test)]
 
@@ -21,15 +21,17 @@ enum Gov {
     UnfreezePair,
     ProposeUpgrade,
     CancelUpgrade,
+    SetPairFeeParams,
 }
 
-const ALL: [Gov; 6] = [
+const ALL: [Gov; 7] = [
     Gov::Pause,
     Gov::Unpause,
     Gov::FreezePair,
     Gov::UnfreezePair,
     Gov::ProposeUpgrade,
     Gov::CancelUpgrade,
+    Gov::SetPairFeeParams,
 ];
 
 /// A freshly deployed factory with `n` registered signers.
@@ -70,6 +72,16 @@ fn call(
         Gov::UnfreezePair => c.try_unfreeze_pair(presented, &pair).map(|_| ()),
         Gov::ProposeUpgrade => c.try_propose_upgrade(presented, &hash).map(|_| ()),
         Gov::CancelUpgrade => c.try_cancel_upgrade(presented).map(|_| ()),
+        Gov::SetPairFeeParams => {
+            let update = coralswap_shared::FeeParamsUpdate {
+                baseline_fee_bps: Some(40),
+                min_fee_bps: None,
+                max_fee_bps: None,
+                ramp_up_multiplier: None,
+                cooldown_divisor: None,
+            };
+            c.try_set_pair_fee_params(presented, &pair, &update).map(|_| ())
+        }
     };
     match r {
         Ok(()) => Ok(()),

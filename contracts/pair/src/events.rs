@@ -94,6 +94,12 @@ impl PairEvents {
         env.events().publish((symbol_short!("stl_thrsh"),), (new_threshold,));
     }
 
+    /// One dynamic-fee parameter changed (issue #327). `name` is the parameter
+    /// (`baseline`, `min`, `max`, `ramp_up`, `cooldown`).
+    pub fn fee_param_updated(env: &Env, name: Symbol, old_value: u32, new_value: u32) {
+        env.events().publish((symbol_short!("fee_param"), name), (old_value, new_value));
+    }
+
     pub fn protocol_fee_collected(env: &Env, fee_to: &Address, amount_a: i128, amount_b: i128) {
         env.events()
             .publish((Symbol::new(env, "protocol_fee"), fee_to.clone()), (amount_a, amount_b));

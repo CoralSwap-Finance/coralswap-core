@@ -41,4 +41,7 @@ pub enum FactoryError {
     ProposalNotSucceeded = 24,
     /// The cross-contract execution of a queued proposal's payload failed.
     ProposalExecutionFailed = 25,
+    /// The pair rejected a fee-parameter update (invalid values, or the pair
+    /// could not be invoked) (issue #327).
+    PairFeeParamsRejected = 26,
 }

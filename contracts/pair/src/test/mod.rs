@@ -22,6 +22,7 @@
 mod auth_matrix;
 mod burn;
 mod dynamic_fee;
+mod fee_params;
 //mod events;
 mod flash_loan;
 mod frozen;

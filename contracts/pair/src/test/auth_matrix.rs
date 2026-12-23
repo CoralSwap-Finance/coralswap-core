@@ -16,6 +16,7 @@
 //! | `burn`                 | `to`       | any other address                  |
 //! | `burn_single_side`     | `to`       | any other address                  |
 //! | `set_stale_threshold`  | `factory`  | anyone else, incl. `to`           |
+//! | `set_fee_params`       | `factory`  | anyone else, incl. `to`           |
 //! | `set_lp_token_paused`  | `factory`  | anyone else, incl. `to`           |
 //! | `set_frozen`           | `factory`  | anyone else, incl. `to`           |
 //!
@@ -44,7 +45,7 @@
 
 use coralswap_lp_token::{LpToken, LpTokenClient};
 use coralswap_mock_flash_receiver::MockFlashReceiver;
-use coralswap_shared::auth_args;
+use coralswap_shared::{auth_args, FeeParamsUpdate};
 use coralswap_shared::test_support as auth;
 use soroban_sdk::testutils::Address as _;
 use soroban_sdk::token::{StellarAssetClient, TokenClient};
@@ -272,6 +273,48 @@ fn factory_only_may_retune_the_oracle() {
     );
 }
 
+fn fee_update() -> FeeParamsUpdate {
+    FeeParamsUpdate {
+        baseline_fee_bps: Some(40),
+        min_fee_bps: None,
+        max_fee_bps: None,
+        ramp_up_multiplier: None,
+        cooldown_divisor: None,
+    }
+}
+
+#[test]
+fn factory_only_may_set_fee_params() {
+    let c = Ctx::new();
+    let update = fee_update();
+
+    auth::allow(&c.env, &c.factory, &c.pair_id, "set_fee_params", auth_args!(&c.env, update.clone()));
+    c.pair.set_fee_params(&update);
+
+    auth::assert_authorized(
+        &c.env,
+        &c.factory,
+        &c.pair_id,
+        "set_fee_params",
+        auth_args!(&c.env, update.clone()),
+    );
+    assert_eq!(c.pair.get_fee_state().baseline_fee_bps, 40);
+}
+
+#[test]
+fn set_fee_params_rejects_a_signer_that_is_not_the_factory() {
+    let c = Ctx::new();
+    let update = fee_update();
+    let before = c.pair.get_fee_state().baseline_fee_bps;
+
+    // An LP holder and an unrelated address both fail; neither is the factory.
+    for who in [&c.user, &c.other] {
+        auth::allow(&c.env, who, &c.pair_id, "set_fee_params", auth_args!(&c.env, update.clone()));
+        assert!(c.pair.try_set_fee_params(&update).is_err(), "only the factory may retune fees");
+    }
+    assert_eq!(c.pair.get_fee_state().baseline_fee_bps, before);
+}
+
 #[test]
 fn factory_only_may_pause_the_lp_token() {
     let c = Ctx::new();
@@ -418,6 +461,7 @@ fn every_gated_entry_point_fails_with_no_authorization_at_all() {
     assert!(c.pair.try_burn(&c.user).is_err());
     assert!(c.pair.try_burn_single_side(&c.user, &1_000i128, &c.token_b_id, &1i128).is_err());
     assert!(c.pair.try_set_stale_threshold(&77).is_err());
+    assert!(c.pair.try_set_fee_params(&fee_update()).is_err());
     assert!(c.pair.try_set_lp_token_paused(&true).is_err());
     assert!(c.pair.try_set_frozen(&true).is_err());
 }

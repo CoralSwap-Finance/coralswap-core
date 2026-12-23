@@ -13,6 +13,7 @@ mod upgrade;
 #[cfg(test)]
 mod test;
 
+use coralswap_shared::FeeParamsUpdate;
 use errors::FactoryError;
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
@@ -41,6 +42,7 @@ pub trait PairInterface {
     fn lp_token(env: Env) -> Address;
     fn set_lp_token_paused(env: Env, paused: bool);
     fn set_stale_threshold(env: Env, new_threshold: u32);
+    fn set_fee_params(env: Env, update: FeeParamsUpdate);
     fn is_lp_token_paused(env: Env) -> bool;
     /// Pair-side half of the factory freeze relay. Only the pair's own factory
     /// may call it (`pair.factory.require_auth()` inside the pair).
@@ -719,6 +721,47 @@ impl Factory {
         PairClient::new(&env, &pair).set_stale_threshold(&threshold);
         storage::extend_instance_ttl(&env);
 
+        Ok(())
+    }
+
+    /// Updates a pair's dynamic-fee parameters (issue #327).
+    ///
+    /// Governance-gated: `signers` must be a strict majority of the factory's
+    /// registered signers (`governance::verify_multisig`), the same quorum as
+    /// `pause` and `freeze_pair`. The factory then calls `Pair::set_fee_params`,
+    /// whose `factory.require_auth()` is satisfied by this contract being the
+    /// invoker.
+    ///
+    /// Each `Some` field of `update` is changed and `None` fields are left
+    /// alone; the pair validates the resulting set
+    /// (`min <= baseline <= max <= 10_000`, `cooldown_divisor >= 1`) and emits a
+    /// `fee_param` event for every value that changed. `Pair::get_fee_state`
+    /// reflects the change immediately.
+    ///
+    /// # Errors
+    /// | Error                  | Condition                                   |
+    /// |------------------------|---------------------------------------------|
+    /// | `NotInitialized`       | Factory storage absent                      |
+    /// | multisig errors        | `signers` is not a valid quorum             |
+    /// | `PairNotFound`         | `pair` was not created by this factory      |
+    /// | `PairFeeParamsRejected`| the pair refused the update                 |
+    pub fn set_pair_fee_params(
+        env: Env,
+        signers: Vec<Address>,
+        pair: Address,
+        update: FeeParamsUpdate,
+    ) -> Result<(), FactoryError> {
+        let storage = storage::get_factory_storage(&env).ok_or(FactoryError::NotInitialized)?;
+        governance::verify_multisig(&env, &storage.signers, &signers)?;
+
+        if !storage::is_pair(&env, &pair) {
+            return Err(FactoryError::PairNotFound);
+        }
+        PairClient::new(&env, &pair)
+            .try_set_fee_params(&update)
+            .map_err(|_| FactoryError::PairFeeParamsRejected)?
+            .map_err(|_| FactoryError::PairFeeParamsRejected)?;
+        storage::extend_instance_ttl(&env);
         Ok(())
     }
 

@@ -37,6 +37,9 @@ pub enum PairError {
     LpTokenRejected = 124,
     /// This pool is frozen by the factory admin (incident response).
     ContractFrozen = 125,
+    /// A dynamic-fee parameter update is empty or would leave the parameters
+    /// inconsistent (issue #327).
+    InvalidFeeParams = 126,
 }
 
 #[contracterror]
