@@ -17,5 +17,9 @@ path = "reward_integration.rs"
 name = "limit_order_integration"
 path = "limit_order_integration.rs"
 
+[[test]]
+name = "storage_ttl"
+path = "storage_ttl.rs"
+
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
