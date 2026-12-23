@@ -8,6 +8,8 @@ fn setup_pair(env: &Env) -> (PairClient<'static>, Address, Address, Address, Add
     // BLANKET MOCK (issue #314): oracle staleness arithmetic, not authorization.
     // Guards are covered by the per-contract `auth_matrix` module.
     env.mock_all_auths_allowing_non_root_auth();
+    env.ledger().set_timestamp(1_760_000_000);
+    env.ledger().set_sequence_number(55_000_000);
 
     // Create mock token contracts (use Pair as mock since we only need Address)
     let token_a_id = env.register(Pair, ());
@@ -218,7 +220,7 @@ fn test_set_stale_threshold_affects_decay_behavior() {
     pair_client.set_stale_threshold(&1u32);
 
     // Move forward some ledgers
-    env.ledger().set_sequence_number(10);
+    env.ledger().set_sequence_number(55_000_010);
 
     // Since this is an integration test and we don't have direct access to internal state,
     // we verify the function was called without error

@@ -156,7 +156,7 @@ fn init_state_is_coherent() {
 
         // Fee state starts with no accumulated volatility and a consistent range.
         assert_eq!(fee.vol_accumulator, 0);
-        assert_eq!(fee.last_fee_update, 0);
+        assert_eq!(fee.last_fee_update_ledger, 0);
         assert!(fee.min_fee_bps <= fee.baseline_fee_bps);
         assert!(fee.baseline_fee_bps <= fee.max_fee_bps);
     });

@@ -14,7 +14,7 @@ const MAX_DECAY_PERIODS: u64 = 64;
 /// # Decay math
 ///
 /// ```text
-/// elapsed       = current_ledger - last_fee_update
+/// elapsed       = current_ledger - last_fee_update_ledger
 /// decay_periods = elapsed / decay_threshold_blocks
 /// vol_new       = vol_old / cooldown_divisor ^ decay_periods
 /// ```
@@ -23,7 +23,7 @@ const MAX_DECAY_PERIODS: u64 = 64;
 /// overflow from exponentiation, and cap iterations at [`MAX_DECAY_PERIODS`]
 /// to bound gas costs.
 pub fn apply_time_decay(_env: &Env, fee_state: &mut FeeState, current_ledger: u64) {
-    let elapsed = current_ledger.saturating_sub(fee_state.last_fee_update);
+    let elapsed = current_ledger.saturating_sub(fee_state.last_fee_update_ledger);
 
     // Nothing to do if no time passed or accumulator is already zero.
     if elapsed == 0 || fee_state.vol_accumulator <= 0 {
@@ -39,7 +39,7 @@ pub fn apply_time_decay(_env: &Env, fee_state: &mut FeeState, current_ledger: u6
     let decay_periods = (elapsed / threshold).min(MAX_DECAY_PERIODS);
 
     // Not enough elapsed time to complete even one decay period — leave
-    // last_fee_update untouched so the unconsumed elapsed time keeps
+    // last_fee_update_ledger untouched so the unconsumed elapsed time keeps
     // accumulating toward the next call instead of being silently reset.
     if decay_periods == 0 {
         return;
@@ -62,5 +62,5 @@ pub fn apply_time_decay(_env: &Env, fee_state: &mut FeeState, current_ledger: u6
     }
 
     // Update ledger sequence to prevent re-decay on the same block.
-    fee_state.last_fee_update = current_ledger;
+    fee_state.last_fee_update_ledger = current_ledger;
 }
