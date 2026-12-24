@@ -100,7 +100,18 @@ pub const INSTANCE_TTL_EXTEND_TO: u32 = 120_960;
 
 /// Extend instance TTL using the canonical pair/router policy.
 pub fn extend_instance_ttl(env: &Env) {
-    env.storage().instance().extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+    extend_ttl_if_low(env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+}
+
+/// Extend instance TTL only when its remaining lifetime is below `threshold`.
+///
+/// Checking the TTL first avoids paying for an extension on every state write.
+/// A successful extension restores at least `extend_to` ledgers of lifetime.
+pub fn extend_ttl_if_low(env: &Env, threshold: u32, extend_to: u32) {
+    let instance = env.storage().instance();
+    if instance.get_ttl() < threshold {
+        instance.extend_ttl(threshold, extend_to);
+    }
 }
 
 // ─────────────────────────────────────────────
@@ -135,7 +146,7 @@ const _: () = assert!(REENTRANCY_TTL_EXTEND_TO >= INSTANCE_TTL_EXTEND_TO);
 
 /// Extend instance TTL for reentrancy-guard lock flips.
 pub fn extend_reentrancy_ttl(env: &Env) {
-    env.storage().instance().extend_ttl(REENTRANCY_TTL_THRESHOLD, REENTRANCY_TTL_EXTEND_TO);
+    extend_ttl_if_low(env, REENTRANCY_TTL_THRESHOLD, REENTRANCY_TTL_EXTEND_TO);
 }
 
 // ─────────────────────────────────────────────
@@ -150,7 +161,7 @@ pub const FACTORY_INSTANCE_BUMP_AMOUNT: u32 = 518_400;
 
 /// Extend instance TTL using the factory policy.
 pub fn extend_factory_instance_ttl(env: &Env) {
-    env.storage().instance().extend_ttl(FACTORY_INSTANCE_THRESHOLD, FACTORY_INSTANCE_BUMP_AMOUNT);
+    extend_ttl_if_low(env, FACTORY_INSTANCE_THRESHOLD, FACTORY_INSTANCE_BUMP_AMOUNT);
 }
 
 // ─────────────────────────────────────────────
@@ -365,6 +376,51 @@ mod tests {
 
         assert_ne!(name_ab, name_ac);
         assert_ne!(symbol_ab, symbol_ac);
+    }
+
+    #[test]
+    fn extend_ttl_if_low_only_extends_below_threshold() {
+        let env = Env::default();
+        let contract_id = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            env.storage().instance().set(&1u32, &1u32);
+            let initial_ttl = env.storage().instance().get_ttl();
+
+            extend_ttl_if_low(&env, initial_ttl, initial_ttl + 10);
+            assert_eq!(env.storage().instance().get_ttl(), initial_ttl);
+
+            extend_ttl_if_low(&env, initial_ttl + 1, initial_ttl + 10);
+            assert!(env.storage().instance().get_ttl() >= initial_ttl + 10);
+        });
+    }
+
+    #[test]
+    fn report_ttl_refresh_cpu_cost() {
+        let env = Env::default();
+        let contract_id = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            env.storage().instance().set(&1u32, &1u32);
+            let ttl = env.storage().instance().get_ttl();
+
+            env.cost_estimate().budget().reset_unlimited();
+            let before = env.cost_estimate().budget().cpu_instruction_cost();
+            extend_ttl_if_low(&env, ttl, ttl + 1);
+            let no_extension =
+                env.cost_estimate().budget().cpu_instruction_cost().saturating_sub(before);
+
+            env.cost_estimate().budget().reset_unlimited();
+            let before = env.cost_estimate().budget().cpu_instruction_cost();
+            extend_ttl_if_low(&env, ttl + 1, ttl + 2);
+            let with_extension =
+                env.cost_estimate().budget().cpu_instruction_cost().saturating_sub(before);
+
+            std::println!(
+                "TTL_REFRESH_CPU no_extension={no_extension} with_extension={with_extension}"
+            );
+            assert!(with_extension > no_extension);
+        });
     }
 }
 

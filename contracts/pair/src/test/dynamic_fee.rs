@@ -657,6 +657,63 @@ fn test_swap_updates_volatility_accumulator() {
 }
 
 #[test]
+fn swap_ttl_refresh_cpu_benchmark() {
+    use crate::{Pair, PairClient};
+    use coralswap_lp_token::{LpToken, LpTokenClient};
+    use mock_token_for_volatility_test::{MockToken, MockTokenClient};
+    use soroban_sdk::{testutils::Address as _, Address, Env, String};
+
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let token_a_id = env.register(MockToken, ());
+    let token_b_id = env.register(MockToken, ());
+    let lp_id = env.register(LpToken, ());
+    let pair_id = env.register(Pair, ());
+    let token_a = MockTokenClient::new(&env, &token_a_id);
+    let token_b = MockTokenClient::new(&env, &token_b_id);
+    let lp_client = LpTokenClient::new(&env, &lp_id);
+    let pair_client = PairClient::new(&env, &pair_id);
+    let user = Address::generate(&env);
+
+    lp_client.initialize(
+        &Address::generate(&env),
+        &7u32,
+        &String::from_str(&env, "Coral LP"),
+        &String::from_str(&env, "CLP"),
+    );
+    pair_client.initialize(&Address::generate(&env), &token_a_id, &token_b_id, &lp_id);
+
+    token_a.mint(&user, &2_000_000);
+    token_b.mint(&user, &2_000_000);
+    token_a.transfer(&user, &pair_id, &1_000_000);
+    token_b.transfer(&user, &pair_id, &1_000_000);
+    pair_client.mint(&user);
+
+    token_a.transfer(&user, &pair_id, &100_000);
+    let (_, reserve_b, _) = pair_client.get_reserves();
+    env.cost_estimate().budget().reset_unlimited();
+    let before = env.cost_estimate().budget().cpu_instruction_cost();
+    pair_client.swap(&0, &(reserve_b / 20), &user);
+    let no_extension = env.cost_estimate().budget().cpu_instruction_cost().saturating_sub(before);
+
+    env.ledger().set_sequence_number(
+        env.ledger().sequence() + coralswap_shared::INSTANCE_TTL_EXTEND_TO
+            - coralswap_shared::INSTANCE_TTL_THRESHOLD
+            + 1,
+    );
+    token_b.transfer(&user, &pair_id, &100_000);
+    let (reserve_a, _, _) = pair_client.get_reserves();
+    env.cost_estimate().budget().reset_unlimited();
+    let before = env.cost_estimate().budget().cpu_instruction_cost();
+    pair_client.swap(&(reserve_a / 20), &0, &user);
+    let with_extension = env.cost_estimate().budget().cpu_instruction_cost().saturating_sub(before);
+
+    std::println!("SWAP_TTL_CPU no_extension={no_extension} with_extension={with_extension}");
+    assert!(with_extension > no_extension);
+}
+
+#[test]
 fn test_multiple_swaps_accumulate_volatility() {
     use crate::{Pair, PairClient};
     use coralswap_lp_token::{LpToken, LpTokenClient};

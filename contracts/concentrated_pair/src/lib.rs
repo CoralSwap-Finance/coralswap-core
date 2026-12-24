@@ -145,7 +145,8 @@ impl ConcentratedPair {
             },
         );
 
-        env.storage().instance().extend_ttl(
+        coralswap_shared::extend_ttl_if_low(
+            &env,
             coralswap_shared::INSTANCE_TTL_THRESHOLD,
             coralswap_shared::INSTANCE_TTL_EXTEND_TO,
         );
@@ -292,7 +293,8 @@ impl ConcentratedPair {
             &amount_calculated.unsigned_abs(),
         );
 
-        env.storage().instance().extend_ttl(
+        coralswap_shared::extend_ttl_if_low(
+            &env,
             coralswap_shared::INSTANCE_TTL_THRESHOLD,
             coralswap_shared::INSTANCE_TTL_EXTEND_TO,
         );
