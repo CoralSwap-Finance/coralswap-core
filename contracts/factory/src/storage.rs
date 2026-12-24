@@ -191,7 +191,7 @@ pub fn remove_pair_fee_override(env: &Env, pair: &Address) {
 
 /// Extend instance storage TTL to keep contract alive.
 pub fn extend_instance_ttl(env: &Env) {
-    env.storage().instance().extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+    coralswap_shared::extend_ttl_if_low(env, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
 }
 
 // ---------------------------------------------------------------------------

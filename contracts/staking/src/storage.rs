@@ -92,7 +92,7 @@ pub fn set_user_stake(env: &Env, user: &Address, amount: i128) {
 /// 7 days bump).  Must be called at the end of every mutating entry point so
 /// the contract stays alive across idle periods.
 pub fn extend_instance_ttl(env: &Env) {
-    env.storage().instance().extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
+    coralswap_shared::extend_ttl_if_low(env, INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
 }
 
 // ---------------------------------------------------------------------------

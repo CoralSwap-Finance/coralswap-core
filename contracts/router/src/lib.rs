@@ -30,12 +30,6 @@ use storage::{
     set_nonce_used, CommitEntry, RouterCommitConfig,
 };
 
-// Shared TTL policy (issue #390): INSTANCE_TTL_THRESHOLD = 60_480 (~3.5d), EXTEND_TO = 120_960 (~7d).
-// Previously local magic 50_000 / 120_960 — now unified via coralswap-shared.
-use coralswap_shared::{
-    INSTANCE_TTL_EXTEND_TO as TTL_EXTEND_TO, INSTANCE_TTL_THRESHOLD as TTL_THRESHOLD,
-};
-
 /// Computes `sha256(sender || token_in || token_out || amount_in || min_out || nonce || salt)`.
 ///
 /// Fields are concatenated in XDR/big-endian encoding so the result is deterministic
@@ -98,13 +92,13 @@ impl Router {
     pub fn initialize(env: Env, factory: Address, hubs: Vec<Address>) {
         set_factory(&env, &factory);
         set_hubs(&env, &hubs);
-        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        coralswap_shared::extend_instance_ttl(&env);
     }
 
     /// Stores the hub token addresses used for multi-hop path discovery.
     pub fn set_hubs(env: Env, hubs: Vec<Address>) {
         set_hubs(&env, &hubs);
-        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        coralswap_shared::extend_instance_ttl(&env);
     }
 
     /// Drains the router's entire balance of `token` to `recipient`, recovering
@@ -126,7 +120,7 @@ impl Router {
         }
         token_client.transfer(&router, &recipient, &amount);
         RouterEvents::sweep(&env, &token, &recipient, amount);
-        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        coralswap_shared::extend_instance_ttl(&env);
         Ok(amount)
     }
 
@@ -618,7 +612,7 @@ impl Router {
             }
         }
         set_commit(&env, &sender, &CommitEntry { hash, ledger: now });
-        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        coralswap_shared::extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -641,7 +635,7 @@ impl Router {
             return Err(RouterError::InvalidCommitConfig);
         }
         set_commit_config(&env, &RouterCommitConfig { max_commits, expiry_ledgers });
-        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        coralswap_shared::extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -672,7 +666,7 @@ impl Router {
                 clear_commit(&env, &sender);
                 let count = get_commit_count(&env);
                 set_commit_count(&env, count.saturating_sub(1));
-                env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+                coralswap_shared::extend_instance_ttl(&env);
                 return true;
             }
         }
@@ -725,7 +719,7 @@ impl Router {
             clear_commit(&env, &sender);
             let count = get_commit_count(&env);
             set_commit_count(&env, count.saturating_sub(1));
-            env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+            coralswap_shared::extend_instance_ttl(&env);
             return Err(RouterError::CommitExpired);
         }
 
@@ -744,7 +738,7 @@ impl Router {
         let count = get_commit_count(&env);
         set_commit_count(&env, count.saturating_sub(1));
         set_nonce_used(&env, &sender, nonce);
-        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        coralswap_shared::extend_instance_ttl(&env);
 
         let (path, _) = Self::get_best_path(env.clone(), token_in, token_out, amount_in)?;
         Self::swap_exact_tokens_multi_hop(

@@ -3,8 +3,10 @@
 Soroban ledger storage is rent-based: every entry carries an expiry ledger,
 and once it expires the data is gone. The TTL fixes (storage-expiry
 hardening, PR #406 and the shared TTL policy in `contracts/shared`) added
-`extend_ttl` calls across the codebase. This document is the **written
-guarantee** of entry lifetimes so that other teams writing to the same
+TTL maintenance across the codebase. Instance storage refreshes use a shared
+threshold check so the extension itself is only requested when remaining TTL
+falls below policy. This document is the **written guarantee** of entry lifetimes so that other
+teams writing to the same
 storage (rewards modules, future staking) cannot silently skip extension
 and let live state expire.
 
@@ -27,16 +29,16 @@ times (cadence math is documented in the shared crate).
 
 | Entry | Type | Written by | Refresh point |
 |---|---|---|---|
-| `Factory` (signers, wasm hashes, version, pause, fee config) | instance | `initialize`, `pause`, `unpause`, `set_fee_to`, `set_fee_to_setter`, `propose_upgrade`, `execute_upgrade`, `cancel_upgrade` | every write (`storage::extend_instance_ttl`) |
-| `Pair(t0, t1)` registry | instance | `create_pair` | `create_pair` |
-| `PairList`, `TotalPairs` | instance | `create_pair` | `create_pair` |
-| `PendingUpgrade` | instance | `propose_upgrade`, `cancel_upgrade` | `propose_upgrade` |
-| `PairFeeOverride(pair)` | instance | `set_pair_fee` | `set_pair_fee` |
-| `PairFrozen(pair)` | instance | `freeze_pair`, `unfreeze_pair` | both (`storage::extend_instance_ttl`); entries are **removed** when unfrozen, so an unfreeze leaves no key behind |
-| `protocol_fee_balance` accumulator | instance | `deposit_protocol_fee` | `deposit_protocol_fee` |
+| `Factory` (signers, wasm hashes, version, pause, fee config) | instance | `initialize`, `pause`, `unpause`, `set_fee_to`, `set_fee_to_setter`, `propose_upgrade`, `execute_upgrade`, `cancel_upgrade` | writes check TTL; refresh below 1 day |
+| `Pair(t0, t1)` registry | instance | `create_pair` | refresh below 1 day |
+| `PairList`, `TotalPairs` | instance | `create_pair` | refresh below 1 day |
+| `PendingUpgrade` | instance | `propose_upgrade`, `cancel_upgrade` | refresh below 1 day |
+| `PairFeeOverride(pair)` | instance | `set_pair_fee` | refresh below 1 day |
+| `PairFrozen(pair)` | instance | `freeze_pair`, `unfreeze_pair` | refresh below 1 day; entries are **removed** when unfrozen, so an unfreeze leaves no key behind |
+| `protocol_fee_balance` accumulator | instance | `deposit_protocol_fee` | refresh below 1 day |
 
-Lifetime guarantee: instance entries are extended to ≥ 30 days on every
-mutating entry point, so idle-but-initialized factories never expire. Reads
+Lifetime guarantee: factory instance TTL is refreshed to 30 days when it falls
+below the 1-day threshold. Reads
 (`get_pair`, views) do **not** extend TTL — they may be called at any time
 and simply return `None` / defaults if storage is gone.
 
@@ -44,19 +46,19 @@ and simply return `None` / defaults if storage is gone.
 
 | Entry | Type | Written by | Refresh point |
 |---|---|---|---|
-| `Pair` state (reserves, tokens, factory, lp_token, k_last) | instance | `initialize`, `mint`, `burn`, `burn_single_side`, `swap`, `sync`, `flash_loan` | every mutating entrypoint (`extend_instance_ttl`) |
-| `ProtocolFeeA` / `ProtocolFeeB` accumulators | instance | `swap` (when protocol fee is active) | `swap` |
-| fee-state / dynamic-fee accumulators | instance | `sync`, `swap` | `sync` |
+| `Pair` state (reserves, tokens, factory, lp_token, k_last) | instance | `initialize`, `mint`, `burn`, `burn_single_side`, `swap`, `sync`, `flash_loan` | refresh below 3.5-day threshold |
+| `ProtocolFeeA` / `ProtocolFeeB` accumulators | instance | `swap` (when protocol fee is active) | refresh below 3.5-day threshold |
+| fee-state / dynamic-fee accumulators | instance | `sync`, `swap` | refresh below 3.5-day threshold |
 | reentrancy lock flag | instance | `flash_loan` guard flip | `extend_reentrancy_ttl` at every flip (acquire and release). The flag shares the instance entry with `PairState`, so it cannot expire on its own; the 5_000-ledger floor must stay >= `REENTRANCY_MAX_HOLD_LEDGERS` (720), enforced by compile-time asserts in `contracts/shared` and by `pair::test::reentrancy` (issue #362). The lock must never lapse while held — fail-locked, not fail-open |
-| `Frozen` flag | instance | `set_frozen` (factory contract only) | `set_frozen` (`extend_instance_ttl`); the incident-response halt, cleared by an unfreeze |
-| oracle observations | instance | oracle update paths | same write |
+| `Frozen` flag | instance | `set_frozen` (factory contract only) | refresh below 3.5-day threshold; the incident-response halt, cleared by an unfreeze |
+| oracle observations | instance | oracle update paths | refresh below 3.5-day threshold |
 
 ### Router (all instance storage)
 
 | Entry | Type | Written by | Refresh point |
 |---|---|---|---|
-| `CommitConfig`, `CommitCount`, `Factory` | instance | `set_commit_config`, `set_factory` (admin) | write paths |
-| commits (hash, nonce, ledger) | instance | `commit`, `reveal` (prune/overwrite) | `commit` |
+| `CommitConfig`, `CommitCount`, `Factory` | instance | `set_commit_config`, `set_factory` (admin) | refresh below 3.5-day threshold |
+| commits (hash, nonce, ledger) | instance | `commit`, `reveal` (prune/overwrite) | refresh below 3.5-day threshold |
 
 ### LpToken (persistent entries + instance config)
 
@@ -74,12 +76,11 @@ effectively immortal.
 
 ## The contract (rules other teams must follow)
 
-1. **Every `storage().set` pairs with an `extend_ttl` call** on the same
-   entry (or a documented group extension covering it) in the same
-   call path. Instance writes inside the four core contracts pair with
-   `coralswap_shared::extend_instance_ttl` / `extend_factory_instance_ttl` /
-   `extend_reentrancy_ttl`; LP persistent writes pair with the
-   `LP_PERSISTENT_*` policy.
+1. **Every `storage().set` pairs with TTL maintenance** on the same entry
+   (or a documented group extension covering it) in the same call path.
+   Instance writes inside the core contracts pair with
+   `coralswap_shared::extend_ttl_if_low` through the relevant policy helper;
+   LP persistent writes pair with the `LP_PERSISTENT_*` policy.
 2. **Choose the storage type deliberately**: per-contract configuration and
    hot state → instance; user-owned assets/authorizations that must outlive
    idle periods → persistent.
