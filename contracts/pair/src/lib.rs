@@ -625,6 +625,9 @@ impl Pair {
 
         let lp_balance = TokenClient::new(&env, &state.lp_token).balance(&contract);
 
+        // LP total_supply deliberately returns zero before token initialization
+        // (the LP token documents this SAC-compatible view semantics). Treat
+        // that zero as an empty pool and fail closed before any burn math.
         let total_supply = LpTokenClient::new(&env, &state.lp_token).total_supply();
 
         if total_supply == 0 {
