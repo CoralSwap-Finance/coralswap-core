@@ -8,6 +8,19 @@ use soroban_sdk::testutils::Ledger as _;
 use soroban_sdk::{testutils::Address as _, Address, Env, String};
 
 #[test]
+fn test_uninitialized_views_use_documented_zero_semantics() {
+    let env = Env::default();
+    let contract_id = env.register(LpToken, ());
+    let client = LpTokenClient::new(&env, &contract_id);
+    let account = Address::generate(&env);
+
+    // The read-only views intentionally report an empty token before init.
+    // This locks the contract's documented SAC-compatible semantics.
+    assert_eq!(client.balance(&account), 0);
+    assert_eq!(client.total_supply(), 0);
+}
+
+#[test]
 fn test_approve_rejects_current_ledger_expiration() {
     let env = Env::default();
     // BLANKET MOCK (issue #314): LP token accounting, not authorization.

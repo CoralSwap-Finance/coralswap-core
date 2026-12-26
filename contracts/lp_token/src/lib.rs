@@ -8,7 +8,9 @@
 //!   holding TokenMetadata{decimals,name,symbol}. Reads match SAC expectations:
 //!   decimals/name/symbol return the pair-derived values written at init
 //!   (defaults 7 / Coral LP / CLP, see coralswap-shared). Getters are
-//!   fail-closed (NotInitialized) instead of trapping, which is stricter than SAC.
+//! - Balance and total-supply views intentionally use SAC-compatible zero
+//!   semantics before initialization. This is documented and tested so callers
+//!   do not mistake an API change for a state transition.
 //! - admin() view plus set_admin() alias are provided for SAC parity alongside
 //!   the legacy admin_transfer() entrypoint.
 //! - burn_from() is provided for SAC-style allowance-based burns; pair flows
@@ -311,7 +313,13 @@ impl LpToken {
         Ok(())
     }
 
-    /// Get the balance of an address
+    /// Get the balance of an address.
+    ///
+    /// An uninitialized token has no balances, so this view intentionally
+    /// returns zero, matching the SEP-41/SAC empty-state convention. Callers
+    /// that need to distinguish an uninitialized contract should use a
+    /// state-changing entrypoint (which returns `NotInitialized`) or the
+    /// metadata/admin views.
     pub fn balance(env: Env, id: Address) -> i128 {
         let key = LpTokenKey::Balance(id);
         let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
@@ -526,7 +534,12 @@ impl LpToken {
         Ok(metadata.symbol)
     }
 
-    /// Get the total supply
+    /// Get the total supply.
+    ///
+    /// Before `initialize`, the supply is defined as zero. This is deliberate
+    /// fail-closed behavior for read-only callers and is part of the contract's
+    /// public semantics; pair burn paths treat zero supply as insufficient
+    /// liquidity and refuse to proceed.
     pub fn total_supply(env: Env) -> i128 {
         env.storage().instance().get(&LpTokenKey::TotalSupply).unwrap_or(0)
     }
